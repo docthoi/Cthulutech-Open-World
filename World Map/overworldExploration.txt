@@ -1,0 +1,243 @@
+/**
+ * @file overworldExploration.gs
+ * @description Handles overworld exploration mechanics, including 9x9 scan and town generation.
+ */
+
+const SCAN_RADIUS = 4;
+// For a 9x9 area with 𝕲 in the middle
+const TOWN_SIZE_DISTRICT = 18;
+// Each district is 18x18
+const TOWN_DISTRICTS_PER_QUADRANT = 1; // For a single 18x18 district per quadrant, effectively making a 37x37 town
+const TOWN_BORDER_WIDTH = 1;
+// 1 cell wide empty border
+
+// Building sprites (ensure these are actual Unicode characters or readily available)
+const BUILDING_SPRITES = ['⾕', '⛫', '🏠︎', '🏗', '𖠰', '🏛', '⛩', '🏚', '🏞'];
+/**
+ * Scans the 9x9 area around 𝕲 and attempts to generate a town.
+ * This function should be called after 𝕲 moves.
+ */
+function scanAndGenerateTown() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = spreadsheet.getSheetByName("World Map");
+
+  if (!sheet) {
+    SpreadsheetApp.getUi().alert('Error', `Sheet "World Map" not found.`, SpreadsheetApp.getUi().ButtonSet.OK);
+    return;
+  }
+
+  const charPos = findCharacterPosition(); // Uses findCharacterPosition from travelWorld.gs
+  if (!charPos) {
+    console.error("Character position not found. Cannot scan.");
+    return;
+  }
+
+  const currentRow = charPos.row;
+  const currentCol = charPos.col;
+  // Define the 9x9 scan area (inclusive)
+  const scanStartRow = Math.max(1, currentRow - SCAN_RADIUS);
+  const scanEndRow = Math.min(sheet.getMaxRows(), currentRow + SCAN_RADIUS);
+  const scanStartCol = Math.max(1, currentCol - SCAN_RADIUS);
+  const scanEndCol = Math.min(sheet.getMaxColumns(), currentCol + SCAN_RADIUS);
+
+  // Perform a SINGLE d20 roll for the entire scan operation
+  const roll = Math.floor(Math.random() * 20) + 1;
+  console.log(`Global d20 roll for town generation: ${roll}`);
+
+  let townGenerated = false;
+  let existingBuildingFound = false;
+  // New flag to track existing buildings
+
+  // Only proceed to attempt town generation if the global roll is 20
+  if (roll === 20) {
+    // Get the values in the 9x9 scan area
+    const scanRange = sheet.getRange(scanStartRow, scanStartCol, scanEndRow - scanStartRow + 1, scanEndCol - scanStartCol + 1);
+    const scanValues = scanRange.getValues();
+
+    // Iterate through the scanned values to find any building sprites
+    for (let r = 0; r < scanValues.length; r++) {
+      for (let c = 0; c < scanValues[0].length; c++) {
+        const cellValue = scanValues[r][c];
+        // Check if the cell value is one of our defined building sprites
+        if (BUILDING_SPRITES.includes(cellValue)) {
+          existingBuildingFound = true;
+          console.log(`Found existing building sprite '${cellValue}' at R${scanStartRow + r}C${scanStartCol + c}. Town generation aborted.`);
+          break;
+        }
+      }
+      if (existingBuildingFound) break;
+    }
+
+    if (!existingBuildingFound) { // Only proceed if no existing building was found
+      const townPlacement = getTownPlacementCoordinates(
+        currentRow, currentCol, // Contextual cell (can be char's current pos)
+        currentRow, currentCol, // Character position
+        scanStartRow, scanEndRow, scanStartCol, scanEndCol
+      );
+      if (townPlacement) {
+        console.log(`Global d20 rolled 20. Attempting to generate town at R${townPlacement.r}C${townPlacement.c}`);
+        generateTown(sheet, townPlacement.r, townPlacement.c);
+        townGenerated = true;
+      } else {
+        console.log(`Global d20 rolled 20, but no valid town placement found on the sheet.`);
+      }
+    } else {
+      // Log for clarity if a 20 was rolled but aborted due to existing building
+      console.log(`Town generation skipped: d20 rolled 20, but existing building found in 9x9 scan area.`);
+    }
+  } else {
+    console.log(`Global d20 roll was ${roll}. No town generated this step.`);
+  }
+
+  if (townGenerated) {
+    SpreadsheetApp.getUi().alert('Town Discovered!', 'A new town has been generated nearby!', SpreadsheetApp.getUi().ButtonSet.OK);
+  }
+}
+
+
+/**
+ * Determines a valid starting coordinate for a town adjacent to the 9x9 scan edge.
+ * @param {number} cellRow The row of the cell that rolled a 20. (Not directly used for placement, but for context)
+ * @param {number} cellCol The column of the cell that rolled a 20. (Not directly used for placement, but for context)
+ * @param {number} charRow The current row of the character.
+ * @param {number} charCol The current column of the character.
+ * @param {number} scanStartRow Top row of the 9x9 scan.
+ * @param {number} scanEndRow Bottom row of the 9x9 scan.
+ * @param {number} scanStartCol Left column of the 9x9 scan.
+ * @param {number} scanEndCol Right column of the 9x9 scan.
+ * @returns {Object|null} {startRow, startCol} for the town, or null if no valid spot found.
+ */
+function getTownPlacementCoordinates(cellRow, cellCol, charRow, charCol, scanStartRow, scanEndRow, scanStartCol, scanEndCol) {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAME);
+  if (!sheet) return null;
+  const maxRows = sheet.getMaxRows();
+  const maxCols = sheet.getMaxColumns();
+  // Calculate total town width/height: 2 districts + 1 border = 2*18 + 1 = 37
+  const townTotalDimension = (TOWN_SIZE_DISTRICT * 2) + TOWN_BORDER_WIDTH;
+  let potentialPlacements = [];
+
+  // Try placing North of the 9x9 scan area
+  potentialPlacements.push({
+    r: scanStartRow - townTotalDimension, // Town starts above the scan area
+    c: charCol - Math.floor(townTotalDimension / 2) // Centered horizontally relative to character
+  });
+  // Try placing South of the 9x9 scan area
+  potentialPlacements.push({
+    r: scanEndRow + 1, // Town starts below the scan area
+    c: charCol - Math.floor(townTotalDimension / 2)
+  });
+  // Try placing West of the 9x9 scan area
+  potentialPlacements.push({
+    r: charRow - Math.floor(townTotalDimension / 2), // Centered vertically relative to character
+    c: scanStartCol - townTotalDimension // Town starts left of the scan area
+  });
+  // Try placing East of the 9x9 scan area
+  potentialPlacements.push({
+    r: charRow - Math.floor(townTotalDimension / 2),
+    c: scanEndCol + 1 // Town starts right of the scan area
+  });
+  // Filter out positions that would go out of sheet bounds
+  const validPlacements = potentialPlacements.filter(pos =>
+    pos.r >= 1 &&
+    pos.c >= 1 &&
+    (pos.r + townTotalDimension - 1) <= maxRows &&
+    (pos.c + townTotalDimension - 1) <= maxCols
+  );
+  if (validPlacements.length > 0) {
+    // Return a random valid position
+    return validPlacements[Math.floor(Math.random() * validPlacements.length)];
+  }
+
+  // If no valid adjacent placement, try to find a spot further away, or simply fail.
+  // For now, if no ideal spot is found, return null and prevent town generation.
+  // You could implement more sophisticated fallback logic here if desired.
+  console.warn(`No suitable town placement found near R${charRow}C${charCol}. Consider expanding sheet size or adjusting scan/town dimensions.`);
+  return null;
+}
+
+
+/**
+ * Generates a town structure at the specified start row and column.
+ * A town consists of 4 quadrants separated by a 1-cell empty border.
+ * Each quadrant contains one 18x18 district.
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet The target sheet.
+ * @param {number} startRow The top-left row for town placement.
+ * @param {number} startCol The top-left column for town placement.
+ */
+function generateTown(sheet, startRow, startCol) {
+  // Calculate total town dimensions
+  const totalTownHeight = (TOWN_SIZE_DISTRICT * 2) + TOWN_BORDER_WIDTH;
+  const totalTownWidth = (TOWN_SIZE_DISTRICT * 2) + TOWN_BORDER_WIDTH;
+
+  const currentRange = sheet.getRange(startRow, startCol, totalTownHeight, totalTownWidth);
+  const values = currentRange.getValues();
+  const backgroundColors = currentRange.getBackgrounds(); // Get existing background colors
+
+  // Get existing values to avoid overwriting non-empty cells
+  const newValues = Array(totalTownHeight).fill(0).map(() => Array(totalTownWidth).fill(''));
+
+  // Place districts and borders
+  for (let q = 0; q < 4; q++) {
+    let districtStartRow, districtStartCol;
+    let orientation = Math.random() < 0.5 ? 'row' : 'col';
+    // Randomly choose row or column arrangement
+
+    switch (q) {
+      case 0: // Top-Left Quadrant
+        districtStartRow = 0;
+        districtStartCol = 0;
+        break;
+      case 1: // Top-Right Quadrant
+        districtStartRow = 0;
+        districtStartCol = TOWN_SIZE_DISTRICT + TOWN_BORDER_WIDTH;
+        break;
+      case 2: // Bottom-Left Quadrant
+        districtStartRow = TOWN_SIZE_DISTRICT + TOWN_BORDER_WIDTH;
+        districtStartCol = 0;
+        break;
+      case 3: // Bottom-Right Quadrant
+        districtStartRow = TOWN_SIZE_DISTRICT + TOWN_BORDER_WIDTH;
+        districtStartCol = TOWN_SIZE_DISTRICT + TOWN_BORDER_WIDTH;
+        break;
+    }
+
+    // Populate the 18x18 district
+    for (let r = 0; r < TOWN_SIZE_DISTRICT; r++) {
+      for (let c = 0; c < TOWN_SIZE_DISTRICT; c++) {
+        const globalRow = districtStartRow + r;
+        const globalCol = districtStartCol + c;
+
+        // Ensure we don't overwrite the character if it happened to be in the town's initial placement area
+        if (sheet.getRange(startRow + globalRow, startCol + globalCol).getValue() === CHARACTER) {
+          continue;
+        }
+
+        const currentCellBackgroundColor = backgroundColors[globalRow][globalCol];
+
+        // Check if the cell's background color is one of the "no-spawn" colors
+        if (currentCellBackgroundColor === '#add8e6' || currentCellBackgroundColor === '#ffffff') {
+          newValues[globalRow][globalCol] = ''; // Do not place a building, leave as empty
+        } else {
+          if (orientation === 'row') {
+            if (r % 2 === 0) { // Every other row has buildings
+              newValues[globalRow][globalCol] = BUILDING_SPRITES[Math.floor(Math.random() * BUILDING_SPRITES.length)];
+            } else {
+              newValues[globalRow][globalCol] = '';
+            }
+          } else { // Column orientation
+            if (c % 2 === 0) { // Every other column has buildings
+              newValues[globalRow][globalCol] = BUILDING_SPRITES[Math.floor(Math.random() * BUILDING_SPRITES.length)];
+            } else {
+              newValues[globalCol][globalCol] = ''; // Should be newValues[globalRow][globalCol]
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Set values in one go for performance
+  currentRange.setValues(newValues);
+  // Call the new spawnNPC function
+  spawnNPC(sheet, startRow, startCol, totalTownHeight, totalTownWidth);
+}

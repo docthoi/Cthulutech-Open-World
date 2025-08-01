@@ -1,0 +1,84 @@
+/**
+ * Automates the population of cells M34, L35, and E35 on the 'PC' sheet
+ * based on a user's selection in the dropdown in cell E34.
+ *
+ * Upon a user's selection in E34 (on 'PC'), this function finds a matching row
+ * in the 'Tager' sheet and retrieves values to populate the specified cells.
+ *
+ * @param {GoogleAppsScript.Events.SheetsOnEdit} e The event object from the onEdit trigger.
+ */
+function handleTagerSelection(e) {
+  const sheet = e.source.getActiveSheet();
+
+  // Ensure the edit is on a "PC" sheet and specifically on cell E34
+  if (!sheet.getName().startsWith("PC") || e.range.getA1Notation() !== "E34") {
+    return;
+  }
+
+  const selectedTager = e.value; // The value selected in E34
+
+  // Define the target ranges for clearing
+  const cellsToManage = ["M34", "L35", "E35", "D41", "A43"];
+
+  // If E34 is cleared (e.value is empty or null), clear the dependent cells
+  if (!selectedTager) { // This condition checks for empty string, null, or undefined
+    cellsToManage.forEach(cellA1 => {
+      const range = sheet.getRange(cellA1);
+      range.clearContent();
+      range.setNumberFormat("auto"); // Reset to auto-format
+    });
+    Logger.log("E34 cleared. Dependent Tager cells on PC sheet have been cleared.");
+    return; // Exit after clearing
+  }
+
+  // Get the 'Tager' sheet
+  const tagerSheet = e.source.getSheetByName("Tager");
+  if (!tagerSheet) {
+    Logger.log("Error: 'Tager' sheet not found.");
+    return;
+  }
+
+  // Get all data from the 'Tager' sheet to search for the matching row
+  // Assuming 'Tager' data starts from A1 and the name to match is in column A
+  const tagerData = tagerSheet.getDataRange().getValues();
+
+  let foundRow = null;
+  // Iterate through the rows to find a match in the first column (column A)
+  for (let i = 0; i < tagerData.length; i++) {
+    if (tagerData[i][0] && tagerData[i][0].toString().trim() === selectedTager.toString().trim()) {
+      foundRow = tagerData[i];
+      break;
+    }
+  }
+
+  if (foundRow) {
+    // Define the target ranges and their corresponding column indices in Tager sheet
+    const targetCellsMap = { // Renamed to avoid conflict with cellsToManage
+      "M34": 10, // Column K
+      "L35": 12, // Column M
+      "E35": 11, // Column L
+      "D41": 14, // Column O
+      "A43": 13  // Column N
+    };
+
+    for (const cellA1 in targetCellsMap) {
+      const tagerColumnIndex = targetCellsMap[cellA1];
+      const targetRange = sheet.getRange(cellA1);
+      const valueToSet = foundRow[tagerColumnIndex];
+
+      // Set number format to plain text (@) and then set the value as a string
+      targetRange.setNumberFormat("@");
+      targetRange.setValue(String(valueToSet));
+    }
+
+    Logger.log(`Tager selection '${selectedTager}' processed.`);
+  } else {
+    Logger.log(`Tager selection '${selectedTager}' not found in 'Tager' sheet.`);
+    // If no match is found, clear the cells and reset format
+    cellsToManage.forEach(cellA1 => {
+      const range = sheet.getRange(cellA1);
+      range.clearContent();
+      range.setNumberFormat("auto"); // Reset to auto-format
+    });
+  }
+}

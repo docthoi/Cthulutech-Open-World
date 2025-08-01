@@ -1,0 +1,184 @@
+/**
+ * @file monsterEncounter.gs
+ * @description Handles specific monster encounters, like Ghoul spawning.
+ */
+
+const BESTIARY_SHEET_NAME = "Bestiary";
+const WORLD_MAP_SHEET_NAME = "World Map";
+const PLAYER_CHARACTER = "𝕲"; // Assuming this is defined globally or passed in
+
+/**
+ * Initiates the Ghoul spawning check upon player movement.
+ * This function should be called from travelWorld.gs after character movement.
+ * @param {number} playerRow The current row of the player character.
+ * @param {number} playerCol The current column of the player character.
+ */
+function checkGhoulSpawn(playerRow, playerCol) {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const worldMapSheet = spreadsheet.getSheetByName(WORLD_MAP_SHEET_NAME);
+  if (!worldMapSheet) {
+    console.error(`Sheet "${WORLD_MAP_SHEET_NAME}" not found.`);
+    return;
+  }
+
+  // 1. Roll a d100
+  const roll = Math.floor(Math.random() * 100) + 1;
+  console.log(`d100 roll for Ghoul spawn: ${roll}`);
+
+  // 2. Check if roll is 1 to 10
+  if (roll >= 1 && roll <= 10) {
+    console.log("Ghoul spawn roll succeeded (1-10).");
+
+    // 3. Check player cell fill color
+    const playerCell = worldMapSheet.getRange(playerRow, playerCol);
+    const cellColor = playerCell.getBackground();
+    console.log(`Player cell color: ${cellColor}`);
+
+    // Check if the color matches #006400 (Dark Green)
+    if (cellColor.toLowerCase() === "#006400") {
+      console.log("Player is on a #006400 cell.");
+
+      // 4. Check current time of day (assuming getTimeOfDayEmoji is accessible or implemented here)
+      const timeOfDayEmoji = getTimeOfDayEmoji(); // This function comes from travelWorld.gs
+      console.log(`Current time of day: ${timeOfDayEmoji}`);
+
+      // Check if it's "night" based on the emoji
+      if (timeOfDayEmoji === '🌇' || timeOfDayEmoji === '🌙') { // Sunset or Night
+        console.log("It's night time.");
+
+        // 5. Look up Ghoul details from the Bestiary sheet
+        const ghoulData = getMonsterDataFromBestiary("Ghoul");
+
+        if (ghoulData) {
+          // 6. Find an adjacent spawn location
+          const spawnPos = findAdjacentSpawnLocation(worldMapSheet, playerRow, playerCol);
+
+          if (spawnPos) {
+            // 7. Spawn the Ghoul
+            spawnMonster(worldMapSheet, spawnPos.row, spawnPos.col, ghoulData);
+            SpreadsheetApp.getUi().alert('Encounter!', 'A Ghoul has appeared!', SpreadsheetApp.getUi().ButtonSet.OK);
+          } else {
+            console.warn("No suitable adjacent location found to spawn Ghoul.");
+          }
+        } else {
+          console.warn("Ghoul data not found in Bestiary sheet.");
+        }
+      } else {
+        console.log("Not night time. Ghoul will not spawn.");
+      }
+    } else {
+      console.log("Player cell color is not #006400. Ghoul will not spawn.");
+    }
+  } else {
+    console.log(`Roll ${roll} out of spawn range (1-10). No Ghoul spawn.`);
+  }
+}
+
+/**
+ * Retrieves specific monster data (Ghoul) from the Bestiary sheet.
+ * @param {string} monsterName The name of the monster to look up (e.g., "Ghoul").
+ * @returns {Object|null} An object containing monster data (contentW, hyperlink, noteB) or null if not found.
+ */
+function getMonsterDataFromBestiary(monsterName) {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const bestiarySheet = spreadsheet.getSheetByName(BESTIARY_SHEET_NAME);
+  if (!bestiarySheet) {
+    console.error(`Bestiary sheet "${BESTIARY_SHEET_NAME}" not found.`);
+    return null;
+  }
+
+  const dataRange = bestiarySheet.getDataRange();
+  const values = dataRange.getValues(); // Raw values
+  const richTextValues = dataRange.getRichTextValues(); // For hyperlinks
+
+  // Find the row with the monsterName in column A
+  for (let r = 0; r < values.length; r++) {
+    if (values[r][0] === monsterName) { // Column A is index 0
+      const contentW = values[r][22]; // Column W is index 22
+      const noteB = values[r][1];    // Column B is index 1
+
+      // Check for hyperlink in Column A (the monster name cell)
+      const nameCellRichText = richTextValues[r][0];
+      let hyperlink = null;
+      if (nameCellRichText) {
+        const runs = nameCellRichText.getRuns();
+        if (runs.length > 0) {
+          const firstRun = runs[0];
+          if (firstRun.getLinkUrl()) {
+            hyperlink = firstRun.getLinkUrl();
+          }
+        }
+      }
+
+      return {
+        contentW: contentW,
+        hyperlink: hyperlink,
+        noteB: noteB
+      };
+    }
+  }
+  return null; // Monster not found
+}
+
+/**
+ * Finds a suitable empty cell adjacent to the player's 9x9 field for monster spawning.
+ * It ensures the cell is within bounds and doesn't contain the player or existing buildings.
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet The "World Map" sheet.
+ * @param {number} playerRow The player's current row.
+ * @param {number} playerCol The player's current column.
+ * @returns {Object|null} An object {row, col} for the spawn position, or null if none found.
+ */
+function findAdjacentSpawnLocation(sheet, playerRow, playerCol) {
+  const SCAN_RADIUS = 4; // From overworldExploration.gs, for 9x9 field
+  const possibleOffsets = [];
+
+  // Define offsets for cells adjacent to the 9x9 boundary
+  // Example: one row/column outside the 9x9 box
+  // Cells directly N, S, W, E of the 9x9
+  for (let c = -SCAN_RADIUS; c <= SCAN_RADIUS; c++) {
+      possibleOffsets.push({ dr: -(SCAN_RADIUS + 1), dc: c }); // North edge
+      possibleOffsets.push({ dr: (SCAN_RADIUS + 1), dc: c });  // South edge
+  }
+  for (let r = -SCAN_RADIUS; r <= SCAN_RADIUS; r++) {
+      possibleOffsets.push({ dr: r, dc: -(SCAN_RADIUS + 1) }); // West edge
+      possibleOffsets.push({ dr: r, dc: (SCAN_RADIUS + 1) });  // East edge
+  }
+  // Add corners to ensure full coverage around the 9x9
+  possibleOffsets.push({ dr: -(SCAN_RADIUS + 1), dc: -(SCAN_RADIUS + 1) }); // NW corner
+  possibleOffsets.push({ dr: -(SCAN_RADIUS + 1), dc: (SCAN_RADIUS + 1) });  // NE corner
+  possibleOffsets.push({ dr: (SCAN_RADIUS + 1), dc: -(SCAN_RADIUS + 1) });  // SW corner
+  possibleOffsets.push({ dr: (SCAN_RADIUS + 1), dc: (SCAN_RADIUS + 1) });   // SE corner
+
+  // Filter out duplicate offsets if any, and shuffle for randomness
+  const uniqueOffsets = Array.from(new Set(possibleOffsets.map(o => JSON.stringify(o))))
+                            .map(s => JSON.parse(s));
+  uniqueOffsets.sort(() => Math.random() - 0.5); // Randomize search order
+
+  const maxRows = sheet.getMaxRows();
+  const maxCols = sheet.getMaxColumns();
+
+  for (const offset of uniqueOffsets) {
+    const newRow = playerRow + offset.dr;
+    const newCol = playerCol + offset.dc;
+
+    // Check boundaries
+    if (newRow >= 1 && newRow <= maxRows && newCol >= 1 && newCol <= maxCols) {
+      const targetCell = sheet.getRange(newRow, newCol);
+      const cellValue = targetCell.getValue();
+
+      // Ensure the cell is empty and not the player's position
+      // We also should avoid overwriting any existing buildings or other game elements
+      // If BUILDING_SPRITES is defined elsewhere and globally accessible, use it.
+      // Otherwise, you might need to pass it or re-declare it.
+      if (cellValue === '' || cellValue === null) { // Check for truly empty cells
+         // You might want a more robust check here if other non-building game elements can exist
+        return { row: newRow, col: newCol };
+      }
+    }
+  }
+  return null; // No suitable spawn location found
+}
+
+/**
+ * Places the monster on the map, including its content, hyperlink, and a note.
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet The

@@ -1,0 +1,201 @@
+// playerMovement.gs
+
+/**
+ * Global constants for player movement.
+ */
+const PLAYER_CHAR = '𝕲'; // The character representing the player
+
+/**
+ * Handles the click on the 9-checkbox control panel for player movement.
+ *
+ * @param {GoogleAppsScript.Events.SheetsOnEdit} e The onEdit event object.
+ * @returns {boolean} True if a movement checkbox was handled, false otherwise.
+ */
+function handlePlayerMovement(e) {
+  const range = e.range;
+  const sheet = range.getSheet();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  // Define the control panel range BG9:BI11
+  const CONTROL_PANEL_START_ROW = 9;
+  const CONTROL_PANEL_END_ROW = 11;
+  const CONTROL_PANEL_START_COL = 59; // BG
+  const CONTROL_PANEL_END_COL = 61;   // BI
+
+  // Check if the edited cell is within the control panel bounds
+  if (
+    sheet.getName() === ss.getActiveSheet().getName() &&
+    range.getRow() >= CONTROL_PANEL_START_ROW &&
+    range.getRow() <= CONTROL_PANEL_END_ROW &&
+    range.getColumn() >= CONTROL_PANEL_START_COL &&
+    range.getColumn() <= CONTROL_PANEL_END_COL
+  ) {
+    // Check if the edited cell is a checkbox and if it was just checked (value becomes TRUE)
+    const rule = range.getDataValidation();
+    if (rule && rule.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX && range.getValue() === true) {
+      // Uncheck the checkbox immediately after it's clicked to act like a button
+      range.setValue(false);
+
+      Logger.log(`Player movement control clicked at R${range.getRow()}, C${range.getColumn()}.`);
+
+      // Determine the direction based on the clicked cell
+      let dRow = 0;
+      let dCol = 0;
+
+      const row = range.getRow();
+      const col = range.getColumn();
+
+      // North West (BG9)
+      if (row === 9 && col === 59) { dRow = -1; dCol = -1; }
+      // North (BH9)
+      else if (row === 9 && col === 60) { dRow = -1; dCol = 0; }
+      // North East (BI9)
+      else if (row === 9 && col === 61) { dRow = -1; dCol = 1; }
+      // West (BG10)
+      else if (row === 10 && col === 59) { dRow = 0; dCol = -1; }
+      // East (BI10)
+      else if (row === 10 && col === 61) { dRow = 0; dCol = 1; }
+      // South West (BG11)
+      else if (row === 11 && col === 59) { dRow = 1; dCol = -1; }
+      // South (BH11)
+      else if (row === 11 && col === 60) { dRow = 1; dCol = 0; }
+      // South East (BI11)
+      else if (row === 11 && col === 61) { dRow = 1; dCol = 1; }
+      // BH10 (Center) does nothing
+      else if (row === 10 && col === 60) {
+        Logger.log("Center checkbox (BH10) clicked. No movement triggered.");
+        return true;
+      }
+
+      movePlayer(dRow, dCol);
+      return true;
+    }
+  }
+  return false;
+}
+
+
+/**
+ * Moves the player character '𝕲' in the dungeon.
+ * It reads the current dungeon state from the hidden sheet,
+ * finds the player, calculates the new position, and updates the sheet.
+ *
+ * @param {number} dRow The change in row (e.g., -1 for North, 1 for South).
+ * @param {number} dCol The change in column (e.g., -1 for West, 1 for East).
+ */
+function movePlayer(dRow, dCol) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getActiveSheet();
+  const hiddenSheet = ss.getSheetByName(HIDDEN_SHEET_NAME); // HIDDEN_SHEET_NAME from dungeonCrawl.gs
+
+  if (!hiddenSheet) {
+    SpreadsheetApp.getUi().alert('Error', `Hidden dungeon state sheet ("${HIDDEN_SHEET_NAME}") not found. Please regenerate the dungeon.`, SpreadsheetApp.ButtonSet.OK);
+    Logger.log(`Error: Hidden sheet "${HIDDEN_SHEET_NAME}" not found for player movement.`);
+    return;
+  }
+
+  // 1. Read dungeonGrid from hidden sheet
+  let dungeonGrid;
+  try {
+    // DUNGEON_STATE_GRID_START_ROW, DUNGEON_STATE_GRID_START_COL, DUNGEON_GRID_ROWS, DUNGEON_GRID_COLS from dungeonCrawl.gs
+    dungeonGrid = hiddenSheet.getRange(
+      DUNGEON_STATE_GRID_START_ROW,
+      DUNGEON_STATE_GRID_START_COL,
+      DUNGEON_GRID_ROWS,
+      DUNGEON_GRID_COLS
+    ).getValues();
+  } catch (e) {
+    SpreadsheetApp.getUi().alert('Error', `Failed to load dungeon grid from hidden sheet. Please regenerate the dungeon.`, SpreadsheetApp.ButtonSet.OK);
+    Logger.log(`Error reading dungeon grid from hidden sheet: ${e.message}`);
+    return;
+  }
+
+  // 2. Find current player position ('𝕲') in the visible dungeon area
+  let playerCurrentRowGrid = -1;
+  let playerCurrentColGrid = -1;
+  let playerFound = false;
+
+  // Iterate through the visible dungeon area to find '𝕲'
+  // DUNGEON_START_ROW, DUNGEON_START_COL, DUNGEON_GRID_ROWS, DUNGEON_GRID_COLS from dungeonCrawl.gs
+  const dungeonVisibleRange = sheet.getRange(
+    DUNGEON_START_ROW,
+    DUNGEON_START_COL,
+    DUNGEON_GRID_ROWS,
+    DUNGEON_GRID_COLS
+  );
+  const visibleDungeonValues = dungeonVisibleRange.getValues();
+
+  for (let r = 0; r < DUNGEON_GRID_ROWS; r++) {
+    for (let c = 0; c < DUNGEON_GRID_COLS; c++) {
+      if (visibleDungeonValues[r][c] === PLAYER_CHAR) {
+        playerCurrentRowGrid = r;
+        playerCurrentColGrid = c;
+        playerFound = true;
+        break;
+      }
+    }
+    if (playerFound) break;
+  }
+
+  if (!playerFound) {
+    SpreadsheetApp.getUi().alert('Error', 'Player character (𝕲) not found in the dungeon. Please ensure the dungeon is generated and 𝕲 is visible.', SpreadsheetApp.ButtonSet.OK);
+    Logger.log("Player character '𝕲' not found in the dungeon.");
+    return;
+  }
+
+  // 3. Calculate new player position
+  const playerNextRowGrid = playerCurrentRowGrid + dRow;
+  const playerNextColGrid = playerCurrentColGrid + dCol;
+
+  Logger.log(`Current player grid position: R${playerCurrentRowGrid}, C${playerCurrentColGrid}`);
+  Logger.log(`Attempting to move to grid position: R${playerNextRowGrid}, C${playerNextColGrid}`);
+
+  // 4. Validate new position
+  // Check bounds: DUNGEON_GRID_ROWS, DUNGEON_GRID_COLS from dungeonCrawl.gs
+  if (
+    playerNextRowGrid < 0 || playerNextRowGrid >= DUNGEON_GRID_ROWS ||
+    playerNextColGrid < 0 || playerNextColGrid >= DUNGEON_GRID_COLS
+  ) {
+    SpreadsheetApp.getUi().alert('Movement Blocked', 'Cannot move outside the dungeon boundaries!', SpreadsheetApp.ButtonSet.OK);
+    Logger.log("Movement blocked: Out of dungeon bounds.");
+    return;
+  }
+
+  // Check if target cell is dark gray (#434343) or has content
+  const targetCellType = dungeonGrid[playerNextRowGrid][playerNextColGrid];
+  const targetSheetCell = sheet.getRange(DUNGEON_START_ROW + playerNextRowGrid, DUNGEON_START_COL + playerNextColGrid);
+  const targetCellValue = targetSheetCell.getValue();
+  const targetCellBackground = targetSheetCell.getBackground();
+
+  // CELL_TYPE_EMPTY from dungeonCrawl.gs
+  if (targetCellType === CELL_TYPE_EMPTY || targetCellBackground === "#434343") {
+    SpreadsheetApp.getUi().alert('Movement Blocked', 'Cannot move into dark gray (empty) cells!', SpreadsheetApp.ButtonSet.OK);
+    Logger.log("Movement blocked: Target cell is dark gray (empty).");
+    return;
+  }
+
+  // Check if the target cell has any content (emoji, Bestiary entry, or other text)
+  // We allow moving into cells that are just black (room/corridor) or lightgreen/lightred
+  // but not if they already contain an emoji or Bestiary content.
+  // The only exception is the '𝕲' character itself, which we are moving from.
+  if (targetCellValue !== "" && targetCellValue !== PLAYER_CHAR) {
+      SpreadsheetApp.getUi().alert('Movement Blocked', 'Cannot move into cells that already contain content!', SpreadsheetApp.ButtonSet.OK);
+      Logger.log(`Movement blocked: Target cell has existing content: "${targetCellValue}".`);
+      return;
+  }
+
+
+  // 5. Move the player
+  // Clear the current player position
+  const currentPlayerSheetCell = sheet.getRange(DUNGEON_START_ROW + playerCurrentRowGrid, DUNGEON_START_COL + playerCurrentColGrid);
+  currentPlayerSheetCell.clearContent(); // Remove '𝕲'
+
+  // Place '𝕲' in the new position
+  targetSheetCell.setValue(PLAYER_CHAR);
+  Logger.log(`Player moved from R${playerCurrentRowGrid}, C${playerCurrentColGrid} to R${playerNextRowGrid}, C${playerNextColGrid}.`);
+
+  revealVisionField();
+
+  // Force pending spreadsheet changes to be applied
+  SpreadsheetApp.flush();
+}

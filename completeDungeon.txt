@@ -1,0 +1,462 @@
+
+function handleDungeonAndMovementEdit(e) {
+  // Attempt to handle the dungeon generation checkbox first.
+  // If it's handled, no further onEdit logic is needed for this event.
+  if (typeof handleDungeonCheckbox === 'function' && handleDungeonCheckbox(e)) {
+    return;
+  }
+
+  // If the dungeon checkbox wasn't handled, attempt to handle player movement controls.
+  // If it's handled, no further onEdit logic is needed for this event.
+  if (typeof handleMovementControl === 'function' && handleMovementControl(e)) {
+    return;
+  }
+
+  // Add calls to any other onEdit handler functions here.
+  // Example:
+  // if (typeof handleOtherFeature === 'function' && handleOtherFeature(e)) {
+  //   return;
+  // }
+}
+
+// --- Dungeon Generation Functions ---
+
+/**
+ * Generates a dungeon map within the specified range in the active sheet.
+ * It uses a cellular automata algorithm to create organic, cave-like shapes,
+ * connects isolated floor regions, sets custom colors, and places a player character.
+ */
+function generateDungeon() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getActiveSheet();
+  var targetRange = sheet.getRange(DUNGEON_RANGE_A1);
+
+  var numRows = targetRange.getNumRows();
+  var numCols = targetRange.getNumColumns();
+
+  // Clear any existing content and formatting from the target range
+  targetRange.clearContent();
+  targetRange.clearFormat();
+  // --- Cellular Automata Dungeon Generation Parameters ---
+  var dungeonGrid = []; // true for floor, false for wall.
+  var fillPercentage = 0.45;
+  var iterations = 6;
+  var wallToFloorThreshold = 5;
+  var floorToWallThreshold = 2;
+  // --- Step 1: Initialize the grid randomly ---
+  for (var r = 0; r < numRows; r++) {
+    dungeonGrid[r] = [];
+    for (var c = 0; c < numCols; c++) {
+      // Ensure the outer border is always a wall.
+      if (r === 0 || r === numRows - 1 || c === 0 || c === numCols - 1) {
+        dungeonGrid[r][c] = false;
+      } else {
+        dungeonGrid[r][c] = Math.random() < fillPercentage;
+      }
+    }
+  }
+
+  // --- Step 2: Apply cellular automata rules ---
+  for (var i = 0; i < iterations; i++) {
+    var newGrid = [];
+    for (var r = 0; r < numRows; r++) {
+      newGrid[r] = [];
+      for (var c = 0; c < numCols; c++) {
+        if (r === 0 || r === numRows - 1 || c === 0 || c === numCols - 1) {
+          newGrid[r][c] = false;
+          continue;
+        }
+
+        var floorNeighbors = 0;
+        for (var dr = -1; dr <= 1; dr++) {
+          for (var dc = -1; dc <= 1; dc++) {
+            if (dr === 0 && dc === 0) continue;
+            var nr = r + dr;
+            var nc = c + dc;
+            if (nr >= 0 && nr < numRows && nc >= 0 && nc < numCols && dungeonGrid[nr][nc]) {
+              floorNeighbors++;
+            }
+          }
+        }
+
+        if (dungeonGrid[r][c]) {
+          newGrid[r][c] = floorNeighbors > floorToWallThreshold;
+        } else {
+          newGrid[r][c] = floorNeighbors >= wallToFloorThreshold;
+        }
+      }
+    }
+    dungeonGrid = newGrid;
+  }
+
+  // --- Step 3: Connect orphaned rooms ---
+  var visitedGrid = Array(numRows).fill(0).map(function() { return Array(numCols).fill(false); });
+  var components = [];
+
+  function isValid(r, c) {
+    return r >= 0 && r < numRows && c >= 0 && c < numCols;
+  }
+
+  function findConnectedComponent(startR, startC) {
+    var component = [];
+    var queue = [{ r: startR, c: startC }];
+    visitedGrid[startR][startC] = true;
+    var dr = [-1, 1, 0, 0];
+    // 4-way
+    var dc = [0, 0, -1, 1];
+    // 4-way
+
+    while (queue.length > 0) {
+      var currentCell = queue.shift();
+      var r = currentCell.r;
+      var c = currentCell.c;
+      component.push({ r: r, c: c });
+
+      for (var i = 0; i < 4; i++) {
+        var nr = r + dr[i];
+        var nc = c + dc[i];
+        if (isValid(nr, nc) && dungeonGrid[nr][nc] && !visitedGrid[nr][nc]) {
+          visitedGrid[nr][nc] = true;
+          queue.push({ r: nr, c: nc });
+        }
+      }
+    }
+    return component;
+  }
+
+  for (var r = 0; r < numRows; r++) {
+    for (var c = 0; c < numCols; c++) {
+      if (dungeonGrid[r][c] && !visitedGrid[r][c]) {
+        var component = findConnectedComponent(r, c);
+        if (component.length > 0) {
+          components.push(component);
+        }
+      }
+    }
+  }
+
+  components.sort(function(a, b) { return b.length - a.length; });
+  if (components.length > 1) {
+    var mainComponent = components[0];
+    for (var i = 1; i < components.length; i++) {
+      var orphanComponent = components[i];
+      var minDistance = Infinity;
+      var connectPointOrphan = null;
+      var connectPointMain = null;
+      for (var oCellIdx in orphanComponent) {
+        var oCell = orphanComponent[oCellIdx];
+        for (var mCellIdx in mainComponent) {
+          var mCell = mainComponent[mCellIdx];
+          var dist = Math.sqrt(
+            Math.pow(oCell.r - mCell.r, 2) + Math.pow(oCell.c - mCell.c, 2)
+          );
+          if (dist < minDistance) {
+            minDistance = dist;
+            connectPointOrphan = oCell;
+            connectPointMain = mCell;
+          }
+        }
+      }
+
+      if (connectPointOrphan && connectPointMain) {
+        var currR = connectPointOrphan.r;
+        var currC = connectPointOrphan.c;
+
+        while (currC !== connectPointMain.c) {
+          dungeonGrid[currR][currC] = true;
+          if (currC < connectPointMain.c) currC++;
+          else currC--;
+        }
+        while (currR !== connectPointMain.r) {
+          dungeonGrid[currR][currC] = true;
+          if (currR < connectPointMain.r) currR++;
+          else currR--;
+        }
+        dungeonGrid[connectPointMain.r][connectPointMain.c] = true;
+      }
+    }
+  }
+
+  // --- Step 4: Place Spawn and Exit points ---
+  var floorCells = [];
+  for (var r = 0; r < numRows; r++) {
+    for (var c = 0; c < numCols; c++) {
+      if (dungeonGrid[r][c]) {
+        floorCells.push({ r: r, c: c });
+      }
+    }
+  }
+
+  var spawnCell = null;
+  var exitCell = null;
+  if (floorCells.length > 0) {
+    // Select a random spawn cell
+    var spawnIndex = Math.floor(Math.random() * floorCells.length);
+    spawnCell = floorCells[spawnIndex];
+
+    // Select a random exit cell, ensuring it's not the same as the spawn cell
+    var exitIndex;
+    do {
+      exitIndex = Math.floor(Math.random() * floorCells.length);
+    } while (exitIndex === spawnIndex && floorCells.length > 1); // Ensure different if possible
+    exitCell = floorCells[exitIndex];
+  }
+
+  // --- Step 5: Apply the generated dungeon to the Google Sheet with colors and player ---
+  var backgrounds = [];
+  var values = [];
+  for (var r = 0; r < numRows; r++) {
+    backgrounds[r] = [];
+    values[r] = [];
+    for (var c = 0; c < numCols; c++) {
+      if (dungeonGrid[r][c]) {
+        backgrounds[r][c] = FLOOR_COLOR;
+        // Default floor color
+        values[r][c] = "";
+        // Empty floor cell
+      } else {
+        backgrounds[r][c] = WALL_COLOR;
+        // Wall color
+        values[r][c] = "";
+        // Empty wall cell
+      }
+    }
+  }
+
+  // Apply spawn and exit colors and values
+  if (spawnCell) {
+    backgrounds[spawnCell.r][spawnCell.c] = SPAWN_COLOR;
+    values[spawnCell.r][spawnCell.c] = PLAYER_EMOJI; // Place player at spawn
+    // Store player position in PropertiesService for persistence
+    PropertiesService.getUserProperties().setProperty('playerRow', spawnCell.r);
+    PropertiesService.getUserProperties().setProperty('playerCol', spawnCell.c);
+    var dungeonStartRow = targetRange.getRow();
+var dungeonStartCol = targetRange.getColumn();
+applyFieldVision(dungeonStartRow + spawnCell.r, dungeonStartCol + spawnCell.c);
+
+  }
+  if (exitCell) {
+    backgrounds[exitCell.r][exitCell.c] = EXIT_COLOR;
+    // Ensure exit cell doesn't overwrite player if they happen to be the same initially
+    if (spawnCell && spawnCell.r === exitCell.r && spawnCell.c === exitCell.c) {
+      // Do nothing, player is already there.
+    } else {
+      values[exitCell.r][exitCell.c] = "";
+      // Exit cell is empty unless player is on it
+    }
+  }
+
+  targetRange.setBackgrounds(backgrounds);
+  targetRange.setValues(values);
+  // Set all cell values at once
+
+  // Optional: Set some default cell formatting for better appearance.
+  targetRange.setFontColor("#000000");
+  // Set font color (though cells are empty)
+  targetRange.setFontSize(12); // Slightly larger font for emoji
+  targetRange.setHorizontalAlignment("center");
+  targetRange.setVerticalAlignment("middle");
+}
+
+// --- Player Movement Functions ---
+
+/**
+ * Handles the logic for the dungeon generation checkbox (BD14).
+ * Checks if the edited cell is BD14 and if it's checked.
+ * If so, it triggers the dungeon generation and unchecks the box.
+ *
+ * @param {GoogleAppsScript.Events.Sheets.Edit} e The edit event object.
+ * @returns {boolean} True if the event was handled (i.e., the BD14 checkbox was clicked), false otherwise.
+ */
+function handleDungeonCheckbox(e) {
+  var range = e.range;
+  var cellA1 = range.getA1Notation();
+
+  var TRIGGER_CELL = "BD14";
+  // The cell where your checkbox is located
+
+  // Check if the edited cell is the trigger cell and if its value is true (checked).
+  if (cellA1 === TRIGGER_CELL && range.getValue() === true) {
+    generateDungeon();
+    // Call the main dungeon generation function
+    range.setValue(false);
+    // Uncheck the checkbox after generation
+    return true;
+    // Indicate that this event was handled
+  }
+  return false;
+  // Indicate that this event was not handled by this function
+}
+
+/**
+ * Moves the player character (🕴️) within the dungeon map.
+ * This function reads the current player position from PropertiesService,
+ * calculates the new position based on the given delta, checks for walls,
+ * updates the player's location on the sheet, and saves the new position.
+ *
+ * This function is intended to be called by your 'handleMovementControl' function.
+ *
+ * @param {number} deltaR Change in row (e.g., -1 for up, 1 for down).
+ * @param {number} deltaC Change in column (e.g., -1 for left, 1 for right).
+ */
+function movePlayer(deltaR, deltaC) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getActiveSheet();
+  var userProperties = PropertiesService.getUserProperties();
+  // Retrieve current player position from properties.
+  // Default to 0,0 if not found (though generateDungeon should set it).
+  var playerRow = parseInt(userProperties.getProperty('playerRow') || '0');
+  var playerCol = parseInt(userProperties.getProperty('playerCol') || '0');
+  // Get the dungeon range to calculate absolute cell coordinates
+  var dungeonRange = sheet.getRange(DUNGEON_RANGE_A1);
+  var dungeonStartRow = dungeonRange.getRow();
+  var dungeonStartCol = dungeonRange.getColumn();
+
+  // Calculate the absolute row and column of the current player position
+  var currentPlayerAbsRow = dungeonStartRow + playerRow;
+  var currentPlayerAbsCol = dungeonStartCol + playerCol;
+
+  // Calculate the new potential relative position
+  var newPlayerRow = playerRow + deltaR;
+  var newPlayerCol = playerCol + deltaC;
+
+  // Calculate the new potential absolute position
+  var newPlayerAbsRow = dungeonStartRow + newPlayerRow;
+  var newPlayerAbsCol = dungeonStartCol + newPlayerCol;
+
+  // Get the range for the new potential cell
+  // Use try-catch to gracefully handle out-of-bounds range requests
+  var newCellRange;
+  try {
+    newCellRange = sheet.getRange(newPlayerAbsRow, newPlayerAbsCol);
+  } catch (e) {
+    Logger.log("Movement blocked: Attempted to move out of sheet bounds. Error: " + e.message);
+    return; // Exit if the new position is outside the sheet
+  }
+
+
+  // Check if the new position is within the dungeon bounds and is a floor cell.
+  // A floor cell is identified by its background color (FLOOR_COLOR or SPAWN_COLOR or EXIT_COLOR).
+  var newCellColor = newCellRange.getBackground();
+  // Check if the new cell is a valid floor cell (not a wall)
+  // Ensure it's within the dungeon bounds first
+  if (newPlayerRow >= 0 && newPlayerRow < dungeonRange.getNumRows() &&
+      newPlayerCol >= 0 && newPlayerCol < dungeonRange.getNumColumns() &&
+      (newCellColor === FLOOR_COLOR || newCellColor === SPAWN_COLOR || newCellColor === EXIT_COLOR)
+     ) {
+    // Clear the player from the old cell
+    sheet.getRange(currentPlayerAbsRow, currentPlayerAbsCol).setValue("");
+
+    // Place the player in the new cell
+    newCellRange.setValue(PLAYER_EMOJI);
+
+    // Update stored player position
+    userProperties.setProperty('playerRow', newPlayerRow);
+    userProperties.setProperty('playerCol', newPlayerCol);
+
+    SpreadsheetApp.flush(); // Ensure changes are applied immediately 
+
+    // Add this line here to call the field vision function
+    applyFieldVision(newPlayerAbsRow, newPlayerAbsCol); // Pass the new absolute position 
+
+  } else {
+    // Optionally, log that movement was blocked by a wall or boundary
+    Logger.log("Movement blocked: Wall or out of dungeon bounds.");
+  }
+}
+/**
+ * Handles movement control inputs from specific cells (BG9:BI11).
+ * This function is designed to be called from your main onEdit trigger.
+ * It calculates movement deltas and calls 'movePlayer' to update the player's position.
+ *
+ * @param {GoogleAppsScript.Events.Sheets.Edit} e The edit event object.
+ * @returns {boolean} True if the edit was handled, false otherwise.
+ */
+function handleMovementControl(e) {
+  var range = e.range;
+  var a1Notation = range.getA1Notation().toUpperCase();
+  var sheet = range.getSheet();
+  // Check if the sheet name includes "PC" and if the edited cell is within the control range.
+  if (sheet.getName().includes("PC") && rangeContains(sheet.getRange("BG9:BI11"), range.getRow(), range.getColumn())) {
+    var editedCell = a1Notation;
+
+    var deltaR = 0;
+    // Change in row (vertical movement)
+    var deltaC = 0;
+    // Change in column (horizontal movement)
+
+    // Determine the movement based on which control cell was clicked
+    switch (editedCell) {
+      case "BG9": // Top Left
+        deltaR = -1;
+        deltaC = -1;
+        break;
+      case "BH9": // Top
+        deltaR = -1;
+        deltaC = 0;
+        break;
+      case "BI9": // Top Right
+        deltaR = -1;
+        deltaC = 1;
+        break;
+      case "BG10": // Left
+        deltaR = 0;
+        deltaC = -1;
+        break;
+      case "BH10": // Wait (No Movement)
+        deltaR = 0;
+        deltaC = 0;
+        break;
+      case "BI10": // Right
+        deltaR = 0;
+        deltaC = 1;
+        break;
+      case "BG11": // Bottom Left
+        deltaR = 1;
+        deltaC = -1;
+        break;
+      case "BH11": // Bottom
+        deltaR = 1;
+        deltaC = 0;
+        break;
+      case "BI11": // Bottom Right
+        deltaR = 1;
+        deltaC = 1;
+        break;
+      default:
+        Logger.log("Unknown movement control input.");
+        return false;
+        // Not handled by this function
+    }
+
+    // Call the movePlayer function with the calculated movement deltas
+    // This is the core connection to the player movement logic.
+    movePlayer(deltaR, deltaC);
+
+    // Uncheck the checkbox after the movement action, if it's a checkbox
+    if (range.isChecked()) {
+        range.setValue(false);
+    }
+    return true; // Indicate that this edit was handled by this function
+  }
+  return false;
+  // Indicate that this edit was not handled by this function
+}
+
+/**
+ * Helper function to check if a given row/column is within a specified range.
+ * This is used by handleMovementControl to determine if the edited cell is part of the controls.
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Range} range The range to check against.
+ * @param {number} row The row index to check.
+ * @param {number} col The column index to check.
+ * @returns {boolean} True if the row and column are within the range, false otherwise.
+ */
+function rangeContains(range, row, col) {
+  if (!range || typeof range.getRow !== 'function' || typeof range.getColumn !== 'function') {
+    Logger.log("Warning: Invalid range object passed to rangeContains: " + range);
+    return false;
+  }
+  return row >= range.getRow() && row <= range.getLastRow() &&
+         col >= range.getColumn() && col <= range.getLastColumn();
+}

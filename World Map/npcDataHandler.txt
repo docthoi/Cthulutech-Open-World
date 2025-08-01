@@ -1,0 +1,277 @@
+/**
+ * @file npcDataHandler.gs
+ * @description Manages NPC data generation, storage, and retrieval for consistent encounters.
+ */
+
+const NPC_DATA_SHEET_NAME = "NPC_Data"; // Hidden sheet to store NPC data
+const NPC_SHEET_NAME = "NPC";           // Sheet containing NPC name, description, and dialogue templates
+const NPC_ROLES = ['Mayor', 'Scientist', 'Engineer', 'Chief Police', 'Merchant'];
+
+// Cache for NPC sheet data to avoid repeated reads
+let cachedNpcSheetValues = null;
+
+/**
+ * Gets or generates NPC data for display when the player encounters an NPC.
+ * This function is designed for single NPC interactions.
+ * If an NPC at the given coordinates already exists in the hidden sheet, its data is retrieved.
+ * Otherwise, new NPC data is generated and immediately saved to the hidden sheet.
+ * @param {number} row The row of the NPC on the World Map.
+ * @param {number} col The column of the NPC on the World Map.
+ * @param {string} sprite The NPC sprite encountered.
+ * @returns {Object} An object containing the NPC's sprite, name, role, description, and dialogue.
+ */
+function getNPCDataForDisplay(row, col, sprite) {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  let npcDataSheet = spreadsheet.getSheetByName(NPC_DATA_SHEET_NAME);
+  // Create the hidden sheet if it doesn't exist
+  if (!npcDataSheet) {
+    npcDataSheet = spreadsheet.insertSheet(NPC_DATA_SHEET_NAME);
+    npcDataSheet.hideSheet(); // Hide the sheet from the user
+    // Add headers for clarity in the hidden sheet
+    npcDataSheet.getRange(1, 1, 1, 6).setValues([["Row", "Col", "Sprite", "Role", "Name", "DetailsJSON"]]);
+  }
+
+  const dataRange = npcDataSheet.getDataRange();
+  const values = dataRange.getValues();
+  // Search for existing NPC data in the sheet first
+  for (let i = 1; i < values.length; i++) { // Start from 1 to skip headers
+    const storedRow = values[i][0];
+    const storedCol = values[i][1];
+    const storedSprite = values[i][2];
+    const storedRole = values[i][3];
+    const storedName = values[i][4];
+    const storedDetailsJSON = values[i][5];
+    if (storedRow === row && storedCol === col && storedSprite === sprite) {
+      console.log(`Found existing NPC data for R${row}C${col} in sheet.`);
+      const details = JSON.parse(storedDetailsJSON);
+      return {
+        row: row,
+        col: col,
+        sprite: storedSprite,
+        name: storedName,
+        role: storedRole,
+        description: details.description,
+        dialogue: details.dialogue
+      };
+    }
+  }
+
+  // If not found in the sheet, check if it's in the pending save data (e.g., just spawned)
+  const userProperties = PropertiesService.getUserProperties();
+  const pendingDataString = userProperties.getProperty('pendingNpcSaveData');
+  if (pendingDataString) {
+    try {
+      const npcsToSave = JSON.parse(pendingDataString);
+      for (const npc of npcsToSave) {
+        if (npc.row === row && npc.col === col && npc.sprite === sprite) {
+          console.log(`Found NPC data for R${row}C${col} in pending save data.`);
+          return {
+            row: npc.row,
+            col: npc.col,
+            sprite: npc.sprite,
+            name: npc.name,
+            role: npc.role,
+            description: npc.description,
+            dialogue: npc.dialogue
+          };
+        }
+      }
+    } catch (e) {
+      console.error('Error parsing pending NPC data from PropertiesService: ' + e.message);
+    }
+  }
+
+  // If no existing NPC found (neither in sheet nor pending data), generate new, but with a warning.
+  // This case implies the NPC wasn't part of the initial generation or was lost.
+  console.warn(`NPC data not found for R${row}C${col} (neither in sheet nor pending). Generating new, but this might indicate an issue.`);
+  const generatedDetails = generateNewNPCDetails(); // Generate new details if truly not found
+  const newNpcData = {
+    row: row,
+    col: col,
+    sprite: sprite,
+    name: generatedDetails.name,
+    role: "Stranger", // Default role for dynamically generated or missing NPCs
+    description: generatedDetails.description,
+    dialogue: generatedDetails.dialogue
+  };
+  // Immediately save this single NPC's data
+  saveNPCData(newNpcData); // Save this unique new NPC for future consistency
+  return newNpcData;
+}
+
+/**
+ * Generates random NPC details (name, description, dialogue) from the "NPC" sheet.
+ * This function now caches the "NPC" sheet data to avoid repeated reads.
+ * Assumes "NPC" sheet has:
+ * Column A: Names
+ * Columns B-H: Description categories (Gender, Age, Build, Hair, Dist. Features, Personality, Clothing)
+ * Columns I-V: Dialogue lines
+ * @returns {Object} An object with name, description, and dialogue strings.
+ */
+function generateNewNPCDetails() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const npcSheet = spreadsheet.getSheetByName(NPC_SHEET_NAME);
+  if (!npcSheet) {
+    SpreadsheetApp.getUi().alert('Error', `Sheet "${NPC_SHEET_NAME}" not found. Please create a sheet named "NPC" with data.`, SpreadsheetApp.getUi().ButtonSet.OK);
+    return { name: "Unknown NPC", description: "No description available.", dialogue: "Hello, traveler." };
+  }
+
+  // Load and cache NPC sheet values if not already cached
+  if (!cachedNpcSheetValues) {
+    const dataRange = npcSheet.getDataRange();
+    cachedNpcSheetValues = dataRange.getValues();
+    console.log(`Cached NPC sheet values. Rows: ${cachedNpcSheetValues.length}`);
+  }
+
+  if (cachedNpcSheetValues.length < 2) { // Need at least headers + one row of data
+    console.warn(`"${NPC_SHEET_NAME}" sheet is empty or only has headers. Cannot generate NPC details.`);
+    return { name: "Nameless Wanderer", description: "A mysterious figure.", dialogue: "..." };
+  }
+
+  // Helper function to get a random row index (skipping header)
+  function getRandomDataRowIndex() {
+    return Math.floor(Math.random() * (cachedNpcSheetValues.length - 1)) + 1;
+  }
+
+  // Get Name from a random row's column A
+  const nameRowIndex = getRandomDataRowIndex();
+  const name = cachedNpcSheetValues[nameRowIndex][0] || "No Name";
+
+  // Columns B to H for description (indices 1 to 7)
+  const descriptionParts = [];
+  const descriptionHeaders = cachedNpcSheetValues[0].slice(1, 8); // Get headers for description (Gender, Age, Build, Hair, Dist. Features, Personality, Clothing)
+  for (let i = 1; i <= 7 && i < cachedNpcSheetValues[0].length; i++) { // Iterate through columns
+    const descRowIndex = getRandomDataRowIndex(); // Get a random row for EACH description category
+    const descValue = cachedNpcSheetValues[descRowIndex][i];
+    if (descValue) { // Only add if value exists
+      descriptionParts.push(`${descriptionHeaders[i-1]}: ${descValue}`);
+    }
+  }
+  const description = descriptionParts.join(', ') || "No specific features.";
+
+  // Columns I to V for dialogue (indices 8 to 21)
+  const dialogueParts = [];
+  for (let i = 8; i <= 21 && i < cachedNpcSheetValues[0].length; i++) { // Iterate through dialogue columns
+    const dialogueRowIndex = getRandomDataRowIndex(); // Get a random row for EACH dialogue line
+    const dialogueValue = cachedNpcSheetValues[dialogueRowIndex][i];
+    if (dialogueValue) { // Only add if value exists
+      dialogueParts.push(dialogueValue);
+    }
+  }
+  const dialogue = dialogueParts.join(' ') || "Greetings.";
+  return { name: name, description: description, dialogue: dialogue };
+}
+
+/**
+ * Saves a single NPC's data to the hidden "NPC_Data" sheet.
+ * This function is primarily for when an NPC is encountered for the first time
+ * outside of initial town generation (e.g., if getNPCDataForDisplay generated it).
+ * @param {Object} npcData An object containing row, col, sprite, role, name, description, dialogue.
+ */
+function saveNPCData(npcData) {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  let npcDataSheet = spreadsheet.getSheetByName(NPC_DATA_SHEET_NAME);
+  if (!npcDataSheet) {
+    npcDataSheet = spreadsheet.insertSheet(NPC_DATA_SHEET_NAME);
+    npcDataSheet.hideSheet();
+    npcDataSheet.getRange(1, 1, 1, 6).setValues([["Row", "Col", "Sprite", "Role", "Name", "DetailsJSON"]]);
+  }
+
+  const details = { description: npcData.description, dialogue: npcData.dialogue };
+  const detailsJSON = JSON.stringify(details);
+  npcDataSheet.appendRow([npcData.row, npcData.col, npcData.sprite, npcData.role, npcData.name, detailsJSON]);
+  console.log(`Saved NPC data for R${npcData.row}C${npcData.col} to ${NPC_DATA_SHEET_NAME}.`);
+}
+
+/**
+ * Saves multiple NPCs' data to the hidden "NPC_Data" sheet in a single batch operation.
+ * This is used during initial town generation.
+ * @param {Array<Object>} npcsData An array of NPC data objects, each containing
+ * row, col, sprite, role, name, description, dialogue.
+ */
+function batchSaveNPCData(npcsData) {
+  if (npcsData.length === 0) {
+    console.log("No new NPCs to batch save.");
+    return;
+  }
+
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  let npcDataSheet = spreadsheet.getSheetByName(NPC_DATA_SHEET_NAME);
+
+  if (!npcDataSheet) {
+    npcDataSheet = spreadsheet.insertSheet(NPC_DATA_SHEET_NAME);
+    npcDataSheet.hideSheet();
+    npcDataSheet.getRange(1, 1, 1, 6).setValues([["Row", "Col", "Sprite", "Role", "Name", "DetailsJSON"]]);
+  }
+
+  const dataToAppend = [];
+  for (const npc of npcsData) {
+    const details = { description: npc.description, dialogue: npc.dialogue };
+    const detailsJSON = JSON.stringify(details);
+    dataToAppend.push([npc.row, npc.col, npc.sprite, npc.role, npc.name, detailsJSON]);
+  }
+
+  // Append all rows at once
+  npcDataSheet.getRange(npcDataSheet.getLastRow() + 1, 1, dataToAppend.length, dataToAppend[0].length)
+              .setValues(dataToAppend);
+  console.log(`Batch saved ${npcsData.length} new NPCs to ${NPC_DATA_SHEET_NAME}.`);
+}
+
+/**
+ * Function called by a time-driven trigger to save pending NPC data.
+ * It retrieves data from PropertiesService, performs the batch save,
+ * and then cleans up the properties and the trigger itself.
+ */
+function triggerDelayedNpcDataSave() {
+  const userProperties = PropertiesService.getUserProperties();
+  const pendingDataString = userProperties.getProperty('pendingNpcSaveData');
+
+  if (pendingDataString) {
+    try {
+      let npcsToSave = JSON.parse(pendingDataString);
+      console.log(`Retrieved ${npcsToSave.length} pending NPC data from PropertiesService. Saving now...`);
+
+      const CHUNK_SIZE = 100; // Define a reasonable chunk size to avoid timeouts
+      if (npcsToSave.length > CHUNK_SIZE) {
+        // Save a chunk and re-queue the rest
+        const chunk = npcsToSave.splice(0, CHUNK_SIZE);
+        console.log(`Saving ${chunk.length} NPCs in this chunk. ${npcsToSave.length} remaining.`);
+        batchSaveNPCData(chunk);
+
+        // Re-store remaining data and create a new trigger for the next chunk
+        userProperties.setProperty('pendingNpcSaveData', JSON.stringify(npcsToSave));
+        ScriptApp.newTrigger('triggerDelayedNpcDataSave')
+            .timeBased()
+            .after(10 * 1000) // Trigger again in 10 seconds for the next chunk
+            .create();
+        console.log('New trigger created for remaining NPC data.');
+
+      } else {
+        // Save all remaining (smaller batch)
+        console.log(`Saving final ${npcsToSave.length} NPCs.`);
+        batchSaveNPCData(npcsToSave);
+        userProperties.deleteProperty('pendingNpcSaveData'); // Clean up property after all saving
+        console.log('All pending NPC data saved and property cleared.');
+      }
+
+    } catch (e) {
+      console.error('Error parsing or saving pending NPC data: ' + e.message);
+      // If error occurs, do not delete property or trigger, allow manual inspection/retry
+    }
+  } else {
+    console.log('No pending NPC data found in PropertiesService.');
+  }
+
+  // Delete the current trigger. A new one will be created if more chunks are needed.
+  // This loop ensures only the currently active trigger for this function is deleted.
+  const triggers = ScriptApp.getProjectTriggers();
+  for (let i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'triggerDelayedNpcDataSave') {
+      // Only delete if it's the specific trigger instance that just ran
+      // (This is a simplified check; for complex scenarios, store trigger IDs)
+      ScriptApp.deleteTrigger(triggers[i]);
+      console.log('Current trigger for triggerDelayedNpcDataSave deleted.');
+      break; // Assuming only one such trigger should be active at a time
+    }
+  }
+}

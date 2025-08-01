@@ -1,0 +1,270 @@
+/**
+ * Handles skill check logic triggered by checkboxes in the U28:U49 range on "PC" sheets.
+ * This function calculates skill check results based on expertise, attributes,
+ * dice rolls (including additional dice from AB24), and applies modifiers from Z24.
+ * It also formats the output with rich text to highlight the "best used" dice.
+ *
+ * @param {GoogleAppsScript.Events.Sheets.Edit} e The edit event object.
+ * @returns {boolean} True if the edit was handled by this function, false otherwise.
+ */
+function handleSkillCheck(e) {
+  const sheet = e.source.getActiveSheet();
+  const range = e.range;
+
+  // Check if the sheet name starts with "PC" and the edited column is U (21)
+  if (!sheet.getName().startsWith("PC") || range.getColumn() !== 21) {
+    return false;
+  }
+
+  const row = range.getRow();
+  // Check if the edited row is within the U28 to U49 range
+  if (row < 28 || row > 49) {
+    return false;
+  }
+
+  // Only trigger if the checkbox is checked (TRUE)
+  if (e.value !== "TRUE") {
+    return false;
+  }
+
+  try {
+    let expertise = 0;
+    const expertiseLabel = sheet.getRange(`Y${row}`).getDisplayValue().trim();
+    const lookupSheet = e.source.getSheetByName("Validation");
+    const lookupRange = lookupSheet.getRange("B2:C6").getValues();
+
+    const matchRow = lookupRange.find(row => row[0].toString().trim() === expertiseLabel);
+    if (matchRow) {
+      expertise = parseInt(matchRow[1], 10);
+    } else if (row >= 44 && row <= 49) {
+      // For rows U44:U49 (which might be "General Skills"), expertise is 0 if not found
+      expertise = 0;
+    } else {
+      throw new Error(`Expertise not found for '${expertiseLabel}'`);
+    }
+
+    const attribute = sheet.getRange(`V${row}`).getValue().toString().trim().toLowerCase();
+    const attributeMap = {
+      "agility": 16,
+      "intellect": 17,
+      "perception": 18,
+      "presence": 19,
+      "strength": 20,
+      "tenacity": 21
+    };
+    const attrRow = attributeMap[attribute];
+    if (!attrRow) throw new Error("Invalid attribute");
+
+    const useOverride = sheet.getRange("E33").getValue() === true;
+    const attrCol = useOverride ? "L" : "D";
+    const attrVal = parseInt(sheet.getRange(`${attrCol}${attrRow}`).getValue(), 10);
+    if (isNaN(attrVal)) throw new Error("Missing attribute value");
+
+    // --- DICE ROLLING MECHANISM FOR SKILL CHECKS (U28:U49) ---
+    // Reads AB24 and adds that many d10s to the roll
+    let rolls = [];
+    const ab24Value = sheet.getRange("AB24").getValue();
+    let numDiceFromAB24 = 0;
+
+    // Validate AB24 value to ensure it's a positive number
+    if (typeof ab24Value === 'number' && !isNaN(ab24Value) && ab24Value > 0) {
+      numDiceFromAB24 = Math.floor(ab24Value);
+    }
+
+    // Determine base dice count: expertise or a default of 2 for untrained
+    let baseDiceCount;
+    if (expertise > 0) {
+      baseDiceCount = expertise;
+    } else {
+      baseDiceCount = 2;
+      // Untrained skills roll 2d10
+    }
+
+    // Roll total dice: baseDiceCount + additional dice from AB24
+    for (let i = 0; i < baseDiceCount + numDiceFromAB24; i++) {
+      rolls.push(Math.floor(Math.random() * 10) + 1);
+    }
+    // --- END DICE ROLLING MECHANISM ---
+
+    let rollTotal;
+    let bestUsed = [];
+    let bestMode = "";
+
+    if (expertise === 0) {
+      // For untrained, take the lowest of all rolled dice (including AB24 additions)
+      const lowest = Math.min(...rolls);
+      rollTotal = lowest;
+      bestUsed = [lowest];
+      bestMode = "untrained";
+    } else {
+      const sortedRolls = [...rolls].sort((a, b) => a - b);
+      const counts = {};
+      // Count occurrences of each die roll
+      rolls.forEach(r => counts[r] = (counts[r] || 0) + 1);
+      // --- CHAIN LOGIC: Find longest consecutive sequence of 3 or more ---
+      let bestChain = [];
+      let chainScore = 0;
+
+      for (let i = 0; i < sortedRolls.length; i++) {
+        let currentChain = [sortedRolls[i]];
+        let currentSum = sortedRolls[i];
+        for (let j = i + 1; j < sortedRolls.length; j++) {
+          if (sortedRolls[j] === currentChain[currentChain.length - 1] + 1) {
+            currentChain.push(sortedRolls[j]);
+            currentSum += sortedRolls[j];
+          } else if (sortedRolls[j] === currentChain[currentChain.length - 1]) {
+            // If a duplicate is encountered, skip it for the chain sum/sequence but continue checking for next consecutive
+            continue;
+          } else {
+            break;
+            // Sequence broken
+          }
+        }
+
+        // Only consider chains of length 3 or more for the score
+        if (currentChain.length >= 3) {
+          if (currentSum > chainScore) {
+            bestChain = currentChain;
+            chainScore = currentSum;
+          }
+          // If sums are equal, the first one found (from the lowest starting number) is kept.
+        }
+      }
+
+      // --- DUPLICATE LOGIC: Take the highest value with the most duplicates ---
+      let bestDupes = [];
+      let dupScore = 0;
+
+      let maxCount = 0;
+      let highestValueWithMaxCount = 0;
+      // The actual die value (e.g., '5' if five 5s were rolled)
+
+      for (const [value, count] of Object.entries(counts)) {
+        const numValue = parseInt(value);
+        if (count > maxCount) {
+          maxCount = count;
+          highestValueWithMaxCount = numValue;
+        } else if (count === maxCount && numValue > highestValueWithMaxCount) {
+          // If the count of duplicates is the same, prioritize the higher value (e.g., three 5s over three 4s)
+          highestValueWithMaxCount = numValue;
+        }
+      }
+
+      if (maxCount > 1) { // Only calculate score if there's at least one duplicate pair
+        dupScore = highestValueWithMaxCount * maxCount;
+        bestDupes = Array(maxCount).fill(highestValueWithMaxCount); // Create an array like [2, 2, 2, 2, 2]
+      }
+
+      // === HIGH LOGIC: Take the highest single die roll ===
+      const highVal = Math.max(...rolls);
+      const highScore = highVal;
+
+      // === Compare scores and choose the best mode ===
+      // Prioritize duplicates, then chains, then the highest single roll.
+      if (dupScore >= chainScore && dupScore >= highScore) {
+        bestUsed = bestDupes;
+        rollTotal = dupScore;
+        bestMode = "dup";
+      } else if (chainScore >= highScore) {
+        bestUsed = bestChain;
+        rollTotal = chainScore;
+        bestMode = "chain";
+      } else {
+        bestUsed = [highVal];
+        rollTotal = highScore;
+        bestMode = "high";
+      }
+    }
+
+    // --- Final Calculation and Display ---
+    let total = rollTotal + attrVal;
+    // Current calculation: Roll Total + Attribute Value
+
+    // --- ADDITION: Read and apply modifier from Z24 ---
+    const z24Modifier = sheet.getRange("Z24").getValue();
+    let modifier = 0;
+    if (typeof z24Modifier === 'number' && !isNaN(z24Modifier)) {
+      modifier = z24Modifier;
+    }
+    total += modifier; // Add the modifier from Z24 to the total
+    // --- END ADDITION ---
+
+    const difficulty = parseInt(sheet.getRange("AB26").getValue(), 10);
+    let result;
+    const numOnes = rolls.filter(r => r === 1).length;
+    if (numOnes >= rolls.length / 2) {
+      result = "Critical Failure!";
+      // Critical failure if half or more rolls are 1s
+    } else {
+      result = total >= difficulty ?
+        "Success" : "Failure";
+    }
+
+    // Output results to sheet
+    sheet.getRange("P26").setValue(total);
+    sheet.getRange("P25").setValue(result);
+    // Apply colored rich text to individual rolls in P27
+    const colorMap = {
+      high: "#228B22", // Green for High
+      chain: "#1E90FF", // Blue for Chain
+      dup: "#FF8C00", // Orange for Duplicates
+      untrained: "#FF0000" // Red for Untrained (lowest roll)
+    };
+    const highlightColor = colorMap[bestMode] || "#000000"; // Default to black if mode not found
+
+    const cell = sheet.getRange("P27");
+    const displayText = rolls.join(", ");
+    let richText = SpreadsheetApp.newRichTextValue().setText(displayText).build();
+    let builder = richText.copy();
+
+    let index = 0;
+    // Create a copy of bestUsed so we can remove elements as we match them for highlighting
+    let bestUsedCopy = [...bestUsed];
+    for (let r of rolls) {
+      const str = `${r}`;
+      const len = str.length;
+      const start = index;
+      const end = index + len;
+      // Find if the current roll 'r' is part of the 'bestUsed' combination
+      const matchIndex = bestUsedCopy.indexOf(r);
+      let style;
+      if (matchIndex !== -1) {
+        // If it's a match, apply highlight color and bold
+        style = SpreadsheetApp.newTextStyle()
+          .setForegroundColor(highlightColor)
+          .setBold(true)
+          .build();
+        bestUsedCopy.splice(matchIndex, 1); // Remove matched roll from copy to handle duplicates correctly
+      } else {
+        // Otherwise, use default black color
+        style = SpreadsheetApp.newTextStyle()
+          .setForegroundColor("#000000")
+          .build();
+      }
+
+      builder.setTextStyle(start, end, style);
+      index += len + 2;
+      // Move index past the current number and the comma/space
+    }
+    cell.setRichTextValue(builder.build());
+    // Log details for debugging
+    Logger.log(`Expertise Label: '${expertiseLabel}' → ${expertise} dice`);
+    Logger.log(`All Rolls: ${rolls.join(", ")}`);
+    Logger.log(`Used mode: ${bestMode} → ${bestUsed.join(", ")}`);
+    Logger.log(`Calculated Roll Total (before Attr): ${rollTotal}`);
+    Logger.log(`Result: ${result}, Total Score (Roll+Attr+Modifier): ${total}, Attr Value: ${attrVal}, Modifier (Z24): ${modifier}, Difficulty: ${difficulty}`);
+    // Uncheck the checkbox after triggering the skill check
+    range.setValue(false);
+    return true; // Indicate that the edit was handled
+  } catch (err) {
+    // Display error in P27 if something goes wrong
+    sheet.getRange("P27").setValue(`Error: ${err.message}`);
+    sheet.getRange("P26").setValue(""); // Clear P26 on error
+    sheet.getRange("P25").setValue(""); // Clear P25 on error
+    range.setValue(false);
+    // Uncheck the checkbox even if an error occurs
+    Logger.log(`Skill Check Error: ${err.message} at ${err.lineNumber}`);
+    // Log with line number for better debugging
+    return true; // Indicate that the error was handled
+  }
+}

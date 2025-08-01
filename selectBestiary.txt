@@ -1,0 +1,639 @@
+/**
+ * selectBestiary(e)
+ *
+ * This function handles the logic for looking up monster attributes (Vit, Int, Strength, Actions, Armor, Regen)
+ * from the "Bestiary" sheet based on a selected name in a "PC" sheet,
+ * and also mirrors manual adjustments made in BE, BB, BD, AZ, and AX columns
+ * across all relevant PC sheets.
+ * Additionally, it manages "radio button" like behavior for AV column checkboxes
+ * and calculates a Strength damage bonus for Q23 and displays the selected monster's name in P22.
+ * It also now populates and clears "Weapons" and "Special" tables (BL38:BT48 and BL50:BT60)
+ * based on fixed columns L and U in the Bestiary sheet.
+ *
+ * It is designed to be called from an existing onEdit(e) trigger function
+ * or a custom installable trigger, passing the event object `e`.
+ *
+ * @param {GoogleAppsScript.Events.Sheets.Edit} e The event object containing information about the edit.
+ */
+function selectBestiary(e) {
+  const ss = e.source; // Get the SpreadsheetApp object (the active spreadsheet)
+  const range = e.range; // Get the range of the edited cell(s)
+  const sheet = range.getSheet(); // Get the sheet where the edit occurred
+  const oldValue = e.oldValue; // Get the old value of the edited cell
+  const newValue = e.value; // Get the new value of the edited cell
+
+  // Helper function to safely convert value to boolean for checkboxes
+  function toBoolean(val) {
+    if (typeof val === 'boolean') {
+      return val;
+    }
+    if (typeof val === 'string') {
+      return val.toUpperCase() === 'TRUE';
+    }
+    return false; // Default for unexpected values
+  }
+
+  // --- DEBUGGING: Log current sheet and edited range ---
+  Logger.log(`selectBestiary triggered on sheet: ${sheet.getName()}, edited range: ${range.getA1Notation()}, old_value: "${oldValue}", new_value: "${newValue}"`);
+
+  // --- 1. Validate Sheet Name ---
+  // Check if the name of the edited sheet contains "PC" (case-insensitive).
+  // If not, this script is not relevant for this sheet, so we exit.
+  if (!sheet.getName().toUpperCase().includes("PC")) {
+    Logger.log(`Sheet "${sheet.getName()}" does not contain "PC". Exiting.`);
+    return;
+  }
+
+  // --- 2. Define Constants for Columns and Rows ---
+  const editedRow = range.getRow(); // Get the row number of the edited cell
+  const editedCol = range.getColumn(); // Get the column number of the edited cell
+
+  // Input Columns
+  const INPUT_COL_AW = 49; // 'AW' column for monster names
+  const INPUT_COL_AV = 48; // 'AV' column for radio buttons (checkboxes)
+
+  // Output Columns (Monster Stats)
+  const OUTPUT_COL_BE = 57; // 'BE' column for Vit/Int and full N-column value
+  const OUTPUT_COL_BB = 54; // 'BB' column for Strength
+  const OUTPUT_COL_BD = 56; // 'BD' column for Actions
+  const OUTPUT_COL_AZ = 52; // 'AZ' column
+  const OUTPUT_COL_AX = 50; // 'AX' column
+  const OUTPUT_COL_BA = 53; // 'BA' column
+  const OUTPUT_COL_BC = 55; // 'BC' column
+  const OUTPUT_COL_AY = 51; // 'AY' column
+
+  // Output Cells (Summary)
+  const OUTPUT_CELL_Q23_ROW = 23; // Row for Strength Bonus
+  const OUTPUT_CELL_Q23_COL = 17; // Col 'Q' for Strength Bonus
+  const OUTPUT_CELL_P22_ROW = 22; // Row for Selected Monster Name
+  const OUTPUT_CELL_P22_COL = 16; // Col 'P' for Selected Monster Name
+
+  // Output Ranges for Weapons and Special (BL:BT)
+  const WEAPONS_TABLE_START_ROW = 38;
+  const WEAPONS_TABLE_END_ROW = 48; // BL38:BT48 (11 rows)
+  const SPECIAL_TABLE_START_ROW = 50;
+  const SPECIAL_TABLE_END_ROW = 60; // BL50:BT60 (11 rows)
+  const BL_TO_BT_COLS_COUNT = 9; // Number of columns from 'BL' to 'BT' (inclusive)
+  const OUTPUT_COL_BL = 64; // Column 'BL' is the 64th column
+
+  // Fixed Bestiary Column Indices for Weapons and Special (0-indexed)
+  // Column L is the 12th column, so index is 11.
+  const BESTIARY_WEAPONS_COL_INDEX = 11;
+  // Column U is the 21st column, so index is 20.
+  const BESTIARY_SPECIAL_COL_INDEX = 20;
+
+
+  // These are the specific rows where the tables start (for AW and AV columns).
+  const tableStartRows = [38, 41, 44, 47, 50, 53, 56];
+  // These are the specific rows that contain mirrored data in BE, BB, BD, AZ, and AX columns.
+  const mirroredOutputDataRows = [];
+  for (const startRow of tableStartRows) {
+      mirroredOutputDataRows.push(startRow); // For BE38, BB38, BD38, AX38, AZ38 etc.
+      mirroredOutputDataRows.push(startRow + 1); // For BE39, BB39, BD39, AX39, AZ39 etc.
+  }
+
+  // --- 3. Determine the type of edit ---
+  let isAwEdit = (editedCol === INPUT_COL_AW && tableStartRows.includes(editedRow));
+  let isMirroredOutputEdit = (
+      (editedCol === OUTPUT_COL_BE || editedCol === OUTPUT_COL_BB || editedCol === OUTPUT_COL_BD ||
+       editedCol === OUTPUT_COL_AZ || editedCol === OUTPUT_COL_AX ||
+       editedCol === OUTPUT_COL_BA || editedCol === OUTPUT_COL_BC || editedCol === OUTPUT_COL_AY) && mirroredOutputDataRows.includes(editedRow)
+  );
+  let isAvCheckboxEdit = (editedCol === INPUT_COL_AV && tableStartRows.includes(editedRow));
+
+  // If it's none of the recognized edits, exit.
+  if (!isAwEdit && !isMirroredOutputEdit && !isAvCheckboxEdit) {
+    Logger.log(`Edited cell ${range.getA1Notation()} is not a valid input row/column for Bestiary lookup, mirroring, or radio buttons. Exiting.`);
+    return;
+  }
+
+  // --- Handle AW (Monster Name) Edits ---
+  if (isAwEdit) {
+      // Check if this AW edit is a "clear" operation (newValue is empty)
+      if (!newValue) {
+          let awCellsToProcessForClearing = [];
+          for (let r = range.getRow(); r <= range.getLastRow(); r++) {
+              if (tableStartRows.includes(r)) {
+                  const currentCellValue = sheet.getRange(r, INPUT_COL_AW).getValue();
+                  if (!currentCellValue) {
+                      awCellsToProcessForClearing.push({ row: r, sheetName: sheet.getName() });
+                  }
+              }
+          }
+          if (awCellsToProcessForClearing.length > 0) {
+              handleAwClearing(awCellsToProcessForClearing, ss, tableStartRows, INPUT_COL_AW, OUTPUT_COL_AX, OUTPUT_COL_BE, OUTPUT_COL_BB, OUTPUT_COL_BD, OUTPUT_COL_AY, OUTPUT_COL_AZ, OUTPUT_COL_BA, OUTPUT_COL_BC, OUTPUT_CELL_P22_ROW, OUTPUT_CELL_P22_COL, toBoolean, WEAPONS_TABLE_START_ROW, WEAPONS_TABLE_END_ROW, SPECIAL_TABLE_START_ROW, SPECIAL_TABLE_END_ROW, BL_TO_BT_COLS_COUNT, OUTPUT_COL_BL, BESTIARY_WEAPONS_COL_INDEX, BESTIARY_SPECIAL_COL_INDEX);
+              return;
+          }
+      }
+
+      // If it's an AW edit but NOT a clear (i.e., a name was entered or changed)
+      const selectedName = newValue;
+      Logger.log(`Processing AW edit. Selected monster name: "${selectedName}"`);
+
+      // --- Retrieve Bestiary Data for Lookup (initial load for BE,BB,BD) ---
+      let fullNColumnValue = null;
+      let fullFColumnValue = null;
+      let fullGColumnValue = null;
+      let fullOColumnValue = null;
+      let fullPColumnValue = null;
+
+      const bestiarySheet = ss.getSheetByName("Bestiary");
+      if (!bestiarySheet) {
+          Logger.log("Error: 'Bestiary' sheet not found in the spreadsheet. Please ensure it exists.");
+          return;
+      }
+      // Fetch up to column P (index 15) for initial monster stats
+      const bestiaryData = bestiarySheet.getRange("A2:P" + bestiarySheet.getLastRow()).getValues();
+      for (let i = 0; i < bestiaryData.length; i++) {
+          const bestiaryName = bestiaryData[i][0];
+          if (bestiaryName && String(bestiaryName).toUpperCase() === String(selectedName).toUpperCase()) {
+              fullFColumnValue = bestiaryData[i][5]; // Column F (Strength)
+              fullGColumnValue = bestiaryData[i][6]; // Column G (Actions)
+              fullNColumnValue = bestiaryData[i][13]; // Column N (Vit/Int)
+              fullOColumnValue = bestiaryData[i][14]; // Column O (Armor)
+              fullPColumnValue = bestiaryData[i][15]; // Column P (Regen)
+              Logger.log(`Found "${selectedName}" in Bestiary.`);
+              break;
+          }
+      }
+
+      // --- Determine parsed values for BE38, BB38, BD38 ---
+      let vitIntValueForBE38 = '';
+      if (fullNColumnValue !== null && typeof fullNColumnValue === 'string') {
+        const delimiters = ['/', ',', ' ', ';', '-'];
+        let partsFoundForVit = false;
+        for (const delimiter of delimiters) {
+          if (fullNColumnValue.includes(delimiter)) {
+            const parts = fullNColumnValue.split(delimiter).map(p => p.trim());
+            if (parts.length >= 1) {
+              vitIntValueForBE38 = parts[0];
+              partsFoundForVit = true;
+              break;
+            }
+          }
+        }
+        if (!partsFoundForVit) {
+          vitIntValueForBE38 = fullNColumnValue;
+        }
+      } else if (fullNColumnValue !== null) {
+        vitIntValueForBE38 = fullNColumnValue;
+      }
+
+      let strengthValueForBB38 = '';
+      if (fullFColumnValue !== null && typeof fullFColumnValue === 'string') {
+        const strengthMatch = fullFColumnValue.match(/Strength\s*(\d+)(?:\s*\/\s*(\d+))?(?:\s*\(\+\d+\))?/i);
+        if (strengthMatch) {
+          if (strengthMatch[2]) { strengthValueForBB38 = strengthMatch[2]; }
+          else { strengthValueForBB38 = strengthMatch[1]; }
+        }
+      } else if (fullFColumnValue !== null) {
+          strengthValueForBB38 = fullFColumnValue;
+      }
+
+      let actionsValueForBD38 = '';
+      if (fullGColumnValue !== null) {
+        if (typeof fullGColumnValue === 'string') {
+          const actionsMatch = fullGColumnValue.match(/Actions\s*(\d+)/i);
+          if (actionsMatch && actionsMatch[1] !== undefined) {
+            let parsedValue = parseInt(actionsMatch[1], 10);
+            actionsValueForBD38 = (parsedValue === 0) ? 1 : parsedValue;
+          } else {
+            if (fullGColumnValue.match(/Actions/i)) { actionsValueForBD38 = 1; }
+          }
+        } else if (typeof fullGColumnValue === 'number') {
+          actionsValueForBD38 = (fullGColumnValue === 0) ? 1 : fullGColumnValue;
+        }
+      }
+
+      // --- Propagate AW value and set BE/BB/BD/AX/AY/AZ/BA/BC values on ALL PC sheets ---
+      const allSheets = ss.getSheets();
+      for (const otherSheet of allSheets) {
+        if (otherSheet.getName().toUpperCase().includes("PC")) {
+          try {
+            const targetAwRange = otherSheet.getRange(editedRow, INPUT_COL_AW);
+            const targetP22Range = otherSheet.getRange(OUTPUT_CELL_P22_ROW, OUTPUT_CELL_P22_COL);
+
+            if (targetAwRange.getValue() !== selectedName) {
+              targetAwRange.setValue(selectedName);
+              Logger.log(`Propagating AW value "${selectedName}" to ${otherSheet.getName()}!${targetAwRange.getA1Notation()}`);
+            }
+
+            const firstOutputCol = OUTPUT_COL_AX;
+            const lastOutputCol = OUTPUT_COL_BE;
+            const numCols = lastOutputCol - firstOutputCol + 1;
+
+            const outputRangeStartRow = editedRow;
+            const outputBlockRange = otherSheet.getRange(outputRangeStartRow, firstOutputCol, 2, numCols);
+            let currentOutputValues = outputBlockRange.getValues();
+
+            let valuesToSet = [
+                Array(numCols).fill(''),
+                Array(numCols).fill('')
+            ];
+            let bb39NeedsFormatReset = false;
+
+            valuesToSet[0][OUTPUT_COL_BB - firstOutputCol] = strengthValueForBB38;
+            valuesToSet[0][OUTPUT_COL_BD - firstOutputCol] = actionsValueForBD38;
+            valuesToSet[0][OUTPUT_COL_BE - firstOutputCol] = vitIntValueForBE38;
+
+
+            valuesToSet[1][OUTPUT_COL_BB - firstOutputCol] = fullOColumnValue;
+            valuesToSet[1][OUTPUT_COL_BD - firstOutputCol] = fullPColumnValue;
+            valuesToSet[1][OUTPUT_COL_BE - firstOutputCol] = fullNColumnValue; // N-column full value goes into BE39
+
+            // Preserve AX, AY, AZ, BA, BC cells' existing manual values or fixed labels
+            valuesToSet[0][OUTPUT_COL_AX - firstOutputCol] = currentOutputValues[0][OUTPUT_COL_AX - firstOutputCol];
+            valuesToSet[0][OUTPUT_COL_AY - firstOutputCol] = currentOutputValues[0][OUTPUT_COL_AY - firstOutputCol];
+            valuesToSet[0][OUTPUT_COL_AZ - firstOutputCol] = currentOutputValues[0][OUTPUT_COL_AZ - firstOutputCol];
+            valuesToSet[0][OUTPUT_COL_BA - firstOutputCol] = currentOutputValues[0][OUTPUT_COL_BA - firstOutputCol];
+            valuesToSet[0][OUTPUT_COL_BC - firstOutputCol] = currentOutputValues[0][OUTPUT_COL_BC - firstOutputCol];
+
+            valuesToSet[1][OUTPUT_COL_AX - firstOutputCol] = currentOutputValues[1][OUTPUT_COL_AX - firstOutputCol];
+            valuesToSet[1][OUTPUT_COL_AY - firstOutputCol] = currentOutputValues[1][OUTPUT_COL_AY - firstOutputCol];
+            valuesToSet[1][OUTPUT_COL_AZ - firstOutputCol] = currentOutputValues[1][OUTPUT_COL_AZ - firstOutputCol];
+            valuesToSet[1][OUTPUT_COL_BA - firstOutputCol] = currentOutputValues[1][OUTPUT_COL_BA - firstOutputCol];
+            valuesToSet[1][OUTPUT_COL_BC - firstOutputCol] = currentOutputValues[1][OUTPUT_COL_BC - firstOutputCol];
+
+            if (otherSheet.getRange(editedRow + 1, OUTPUT_COL_BB).getNumberFormat() !== '@') {
+                bb39NeedsFormatReset = true;
+            }
+
+            outputBlockRange.setValues(valuesToSet);
+            Logger.log(`Batch updated BE, BB, BD, AZ, AX, AY, BA, BC cells for row ${editedRow} on ${otherSheet.getName()}.`);
+            if (bb39NeedsFormatReset) {
+                const targetBb39Range = otherSheet.getRange(editedRow + 1, OUTPUT_COL_BB);
+                targetBb39Range.setNumberFormat('@');
+                Logger.log(`Setting ${otherSheet.getName()}!${targetBb39Range.getA1Notation()} format to Plain Text.`);
+            }
+
+            // NEW: If the AV checkbox for this row is active, update the P22, Q23 and BL tables
+            if (toBoolean(otherSheet.getRange(editedRow, INPUT_COL_AV).getValue()) === true) {
+                updateSelectedMonsterOutput(otherSheet, editedRow, ss, toBoolean, OUTPUT_CELL_P22_ROW, OUTPUT_CELL_P22_COL, OUTPUT_CELL_Q23_ROW, OUTPUT_CELL_Q23_COL, INPUT_COL_AW, OUTPUT_COL_BB, WEAPONS_TABLE_START_ROW, WEAPONS_TABLE_END_ROW, SPECIAL_TABLE_START_ROW, SPECIAL_TABLE_END_ROW, BL_TO_BT_COLS_COUNT, OUTPUT_COL_BL, BESTIARY_WEAPONS_COL_INDEX, BESTIARY_SPECIAL_COL_INDEX);
+            }
+
+          } catch (err) {
+            Logger.log(`Error updating ${otherSheet.getName()} for AW propagation: ${err.message}`);
+          }
+        }
+      }
+      return;
+  }
+
+
+  // --- Handle AV (Radio Button) Edit ---
+  if (isAvCheckboxEdit) {
+    const isNewValueTrue = toBoolean(newValue);
+
+    // Optimized: Uncheck all other AV checkboxes, then handle P22, Q23, and BL tables on ALL PC sheets
+    const allSheets = ss.getSheets();
+    for (const otherSheet of allSheets) {
+      if (otherSheet.getName().toUpperCase().includes("PC")) {
+        // --- Batch Update for AV Checkboxes (Radio Button Logic) ---
+        const firstAvRow = tableStartRows[0];
+        const lastAvRow = tableStartRows[tableStartRows.length - 1];
+        const avRangeHeight = lastAvRow - firstAvRow + 1;
+        const avRange = otherSheet.getRange(firstAvRow, INPUT_COL_AV, avRangeHeight, 1);
+        const currentAvValues = avRange.getValues();
+        const newAvValues = currentAvValues.map(row => [...row]);
+
+        for (let i = 0; i < tableStartRows.length; i++) {
+            const row = tableStartRows[i];
+            const rowIndexInAvRange = row - firstAvRow;
+            const targetState = (row === editedRow && isNewValueTrue);
+            newAvValues[rowIndexInAvRange][0] = targetState;
+        }
+        avRange.setValues(newAvValues);
+        Logger.log(`Batch updated AV checkboxes on ${otherSheet.getName()}.`);
+
+        // --- Call helper to update P22, Q23, and BL tables ---
+        if (isNewValueTrue === true) { // If the checkbox was CHECKED, populate tables
+            updateSelectedMonsterOutput(otherSheet, editedRow, ss, toBoolean, OUTPUT_CELL_P22_ROW, OUTPUT_CELL_P22_COL, OUTPUT_CELL_Q23_ROW, OUTPUT_CELL_Q23_COL, INPUT_COL_AW, OUTPUT_COL_BB, WEAPONS_TABLE_START_ROW, WEAPONS_TABLE_END_ROW, SPECIAL_TABLE_START_ROW, SPECIAL_TABLE_END_ROW, BL_TO_BT_COLS_COUNT, OUTPUT_COL_BL, BESTIARY_WEAPONS_COL_INDEX, BESTIARY_SPECIAL_COL_INDEX);
+        } else { // If the checkbox was UNCHECKED, clear tables
+            // Clear P22 and Q23 (only if *no* other AV is checked, handled by final updates)
+            // Clear Weapons Table (BL38:BT48)
+            const emptyWeaponsTable = Array(WEAPONS_TABLE_END_ROW - WEAPONS_TABLE_START_ROW + 1).fill(null).map(() => Array(BL_TO_BT_COLS_COUNT).fill(''));
+            otherSheet.getRange(WEAPONS_TABLE_START_ROW, OUTPUT_COL_BL, emptyWeaponsTable.length, BL_TO_BT_COLS_COUNT).setValues(emptyWeaponsTable);
+            Logger.log(`Cleared Weapons table on ${otherSheet.getName()} due to AV uncheck.`);
+
+            // Clear Special Table (BL50:BT60)
+            const emptySpecialTable = Array(SPECIAL_TABLE_END_ROW - SPECIAL_TABLE_START_ROW + 1).fill(null).map(() => Array(BL_TO_BT_COLS_COUNT).fill(''));
+            otherSheet.getRange(SPECIAL_TABLE_START_ROW, OUTPUT_COL_BL, emptySpecialTable.length, BL_TO_BT_COLS_COUNT).setValues(emptySpecialTable);
+            Logger.log(`Cleared Special table on ${otherSheet.getName()} due to AV uncheck.`);
+        }
+      }
+    }
+
+    // Final P22 and Q23 update across all PC sheets (ensures consistent state)
+    let currentActiveMonsterName = '';
+    let currentStrengthBonus = '';
+    for (const row of tableStartRows) {
+      if (toBoolean(sheet.getRange(row, INPUT_COL_AV).getValue()) === true) {
+        currentActiveMonsterName = sheet.getRange(row, INPUT_COL_AW).getValue();
+        const strengthVal = sheet.getRange(row, OUTPUT_COL_BB).getValue();
+        if (typeof strengthVal === 'number') {
+          if (strengthVal >= 1 && strengthVal <= 3) currentStrengthBonus = -1;
+          else if (strengthVal >= 4 && strengthVal <= 7) currentStrengthBonus = 0;
+          else if (strengthVal >= 8 && strengthVal <= 9) currentStrengthBonus = 1;
+          else if (strengthVal >= 10 && strengthVal <= 11) currentStrengthBonus = 2;
+          else if (strengthVal >= 12 && strengthVal <= 13) currentStrengthBonus = 3;
+          else if (strengthVal >= 14 && strengthVal <= 15) currentStrengthBonus = 4;
+          else if (strengthVal > 15) currentStrengthBonus = 4 + (strengthVal - 15);
+          if (currentStrengthBonus < 0) currentStrengthBonus = Math.max(1, currentStrengthBonus);
+        } else {
+          currentStrengthBonus = 0;
+        }
+        break;
+      }
+    }
+    for (const otherSheet of allSheets) {
+      if (otherSheet.getName().toUpperCase().includes("PC")) {
+        const p22Range = otherSheet.getRange(OUTPUT_CELL_P22_ROW, OUTPUT_CELL_P22_COL);
+        if (p22Range.getValue() !== currentActiveMonsterName) {
+          p22Range.setValue(currentActiveMonsterName);
+          Logger.log(`Final P22 update on ${otherSheet.getName()}: "${currentActiveMonsterName}"`);
+        }
+        const q23Range = otherSheet.getRange(OUTPUT_CELL_Q23_ROW, OUTPUT_CELL_Q23_COL);
+        if (q23Range.getValue() !== currentStrengthBonus) {
+          q23Range.setValue(currentStrengthBonus);
+          Logger.log(`Final Q23 update on ${otherSheet.getName()}: "${currentStrengthBonus}"`);
+        }
+      }
+    }
+    return;
+  }
+
+
+  // --- Handle BE/BB/BD/AZ/AX/BA/BC (Manual Input) Edit ---
+  else if (isMirroredOutputEdit) {
+    const manualValue = newValue;
+    Logger.log(`Processing BE/BB/BD/AZ/AX/BA/BC edit. Manually entered value: "${manualValue}"`);
+    const allSheets = ss.getSheets();
+    for (const otherSheet of allSheets) {
+      if (otherSheet.getName().toUpperCase().includes("PC") && otherSheet.getName() !== sheet.getName()) {
+        const targetRange = otherSheet.getRange(editedRow, editedCol);
+        if (editedCol === OUTPUT_COL_BB && (editedRow % 3 === 2 && editedRow >= 38)) {
+             if (targetRange.getNumberFormat() !== '@') {
+                targetRange.setNumberFormat('@');
+                Logger.log(`Setting ${otherSheet.getName()}!${targetRange.getA1Notation()} format to Plain Text on manual edit.`);
+            }
+        }
+        if (targetRange.getValue() !== manualValue) {
+          try {
+            targetRange.setValue(manualValue);
+            Logger.log(`Propagating manual value "${manualValue}" to ${otherSheet.getName()}!${targetRange.getA1Notation()}`);
+          } catch (err) {
+            Logger.log(`Error propagating manual value to ${otherSheet.getName()}: ${err.message}`);
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * updateSelectedMonsterOutput(targetSheet, activeRow, ss, toBoolean, ...)
+ * Helper function to update Q23, P22, Weapons, and Special tables for the currently
+ * selected monster on a given PC sheet.
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} targetSheet The PC sheet to update.
+ * @param {number} activeRow The row number of the currently active monster (where AV is checked).
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss The SpreadsheetApp object.
+ * @param {Function} toBoolean Helper function to convert to boolean.
+ * @param {number} OUTPUT_CELL_P22_ROW Row for P22.
+ * @param {number} OUTPUT_CELL_P22_COL Col for P22.
+ * @param {number} OUTPUT_CELL_Q23_ROW Row for Q23.
+ * @param {number} OUTPUT_CELL_Q23_COL Col for Q23.
+ * @param {number} INPUT_COL_AW Column for monster name (AW).
+ * @param {number} OUTPUT_COL_BB Column for Strength (BB).
+ * @param {number} WEAPONS_TABLE_START_ROW Start row of Weapons table.
+ * @param {number} WEAPONS_TABLE_END_ROW End row of Weapons table.
+ * @param {number} SPECIAL_TABLE_START_ROW Start row of Special table.
+ * @param {number} SPECIAL_TABLE_END_ROW End row of Special table.
+ * @param {number} BL_TO_BT_COLS_COUNT Number of columns for BL:BT range.
+ * @param {number} OUTPUT_COL_BL Starting column for BL:BT range.
+ * @param {number} BESTIARY_WEAPONS_COL_INDEX Fixed 0-indexed column for Weapons in Bestiary.
+ * @param {number} BESTIARY_SPECIAL_COL_INDEX Fixed 0-indexed column for Special in Bestiary.
+ */
+function updateSelectedMonsterOutput(targetSheet, activeRow, ss, toBoolean, OUTPUT_CELL_P22_ROW, OUTPUT_CELL_P22_COL, OUTPUT_CELL_Q23_ROW, OUTPUT_CELL_Q23_COL, INPUT_COL_AW, OUTPUT_COL_BB, WEAPONS_TABLE_START_ROW, WEAPONS_TABLE_END_ROW, SPECIAL_TABLE_START_ROW, SPECIAL_TABLE_END_ROW, BL_TO_BT_COLS_COUNT, OUTPUT_COL_BL, BESTIARY_WEAPONS_COL_INDEX, BESTIARY_SPECIAL_COL_INDEX) {
+    const selectedMonsterNameToSet = targetSheet.getRange(activeRow, INPUT_COL_AW).getValue();
+
+    // --- Calculate Strength Bonus for Q23 ---
+    let strengthBonusToSet = '';
+    const strengthValue = targetSheet.getRange(activeRow, OUTPUT_COL_BB).getValue();
+    if (typeof strengthValue === 'number') {
+        if (strengthValue >= 1 && strengthValue <= 3) { strengthBonusToSet = -1; }
+        else if (strengthValue >= 4 && strengthValue <= 7) { strengthBonusToSet = 0; }
+        else if (strengthValue >= 8 && strengthValue <= 9) { strengthBonusToSet = 1; }
+        else if (strengthValue >= 10 && strengthValue <= 11) { strengthBonusToSet = 2; }
+        else if (strengthValue >= 12 && strengthValue <= 13) { strengthBonusToSet = 3; }
+        else if (strengthValue >= 14 && strengthValue <= 15) { strengthBonusToSet = 4; }
+        else if (strengthValue > 15) { strengthBonusToSet = 4 + (strengthValue - 15); }
+        if (strengthBonusToSet < 0) { strengthBonusToSet = Math.max(1, strengthBonusToSet); }
+    } else {
+        strengthBonusToSet = 0; // Default if strength value is not a number
+    }
+    Logger.log(`Calculated Strength Bonus for ${selectedMonsterNameToSet}: ${strengthBonusToSet}.`);
+
+    // --- Update Q23 and P22 on this sheet ---
+    const q23Range = targetSheet.getRange(OUTPUT_CELL_Q23_ROW, OUTPUT_CELL_Q23_COL);
+    if (q23Range.getValue() !== strengthBonusToSet) {
+        q23Range.setValue(strengthBonusToSet);
+        Logger.log(`Setting ${targetSheet.getName()}!${q23Range.getA1Notation()} to "${strengthBonusToSet}".`);
+    }
+    const p22Range = targetSheet.getRange(OUTPUT_CELL_P22_ROW, OUTPUT_CELL_P22_COL);
+    if (p22Range.getValue() !== selectedMonsterNameToSet) {
+        p22Range.setValue(selectedMonsterNameToSet);
+        Logger.log(`Setting ${targetSheet.getName()}!${p22Range.getA1Notation()} to "${selectedMonsterNameToSet}".`);
+    }
+
+    // --- Populate Weapons and Special Tables (BL38:BT48 and BL50:BT60) ---
+    const bestiarySheet = ss.getSheetByName("Bestiary");
+    if (!bestiarySheet) {
+        Logger.log("Error: 'Bestiary' sheet not found for Weapons/Special lookup. Skipping BL update.");
+        return;
+    }
+
+    let monsterWeaponsText = '';
+    let monsterSpecialText = '';
+
+    // Determine the widest range needed from Bestiary based on fixed column indices
+    const maxColNeeded = Math.max(
+        bestiarySheet.getLastColumn(), // Default to last column
+        BESTIARY_WEAPONS_COL_INDEX + 1, // +1 for 1-indexed column number for getRange
+        BESTIARY_SPECIAL_COL_INDEX + 1
+    );
+
+    // Fetch the relevant bestiary data
+    // Subtract 1 from getLastRow() because getRange wants number of rows, not end row index.
+    const wideBestiaryData = bestiarySheet.getRange(2, 1, bestiarySheet.getLastRow() - 1, maxColNeeded).getValues();
+
+    let foundMonsterRow = null;
+    // Lookup the monster row using the selected monster name from P22
+    if (selectedMonsterNameToSet) {
+        for (let i = 0; i < wideBestiaryData.length; i++) {
+            const bestiaryName = wideBestiaryData[i][0]; // Monster name is in column A (0-indexed)
+            if (bestiaryName && String(bestiaryName).toUpperCase() === String(selectedMonsterNameToSet).toUpperCase()) {
+                foundMonsterRow = wideBestiaryData[i];
+                break;
+            }
+        }
+    }
+
+    if (foundMonsterRow) {
+        if (BESTIARY_WEAPONS_COL_INDEX < foundMonsterRow.length) {
+            monsterWeaponsText = foundMonsterRow[BESTIARY_WEAPONS_COL_INDEX] || '';
+        } else {
+            Logger.log(`Warning: Bestiary Weapons column (L) is out of bounds for row of monster "${selectedMonsterNameToSet}".`);
+        }
+        if (BESTIARY_SPECIAL_COL_INDEX < foundMonsterRow.length) {
+            monsterSpecialText = foundMonsterRow[BESTIARY_SPECIAL_COL_INDEX] || '';
+        } else {
+            Logger.log(`Warning: Bestiary Special column (U) is out of bounds for row of monster "${selectedMonsterNameToSet}".`);
+        }
+    } else {
+        Logger.log(`Monster "${selectedMonsterNameToSet}" not found in Bestiary or its data is incomplete for Weapons/Special lookup.`);
+    }
+
+    // Prepare and set Weapons data
+    const weaponsLines = String(monsterWeaponsText).split('\n').map(line => line.trim()).filter(line => line.length > 0);
+    const weaponsValuesToSet = Array(WEAPONS_TABLE_END_ROW - WEAPONS_TABLE_START_ROW + 1).fill(null).map(() => Array(BL_TO_BT_COLS_COUNT).fill(''));
+    for (let i = 0; i < weaponsLines.length && i < weaponsValuesToSet.length; i++) {
+        weaponsValuesToSet[i][0] = weaponsLines[i]; // Put each line in the first column ('BL')
+    }
+    targetSheet.getRange(WEAPONS_TABLE_START_ROW, OUTPUT_COL_BL, weaponsValuesToSet.length, BL_TO_BT_COLS_COUNT).setValues(weaponsValuesToSet);
+    Logger.log(`Set Weapons data for ${selectedMonsterNameToSet} on ${targetSheet.getName()}.`);
+
+    // Prepare and set Special data
+    const specialLines = String(monsterSpecialText).split('\n').map(line => line.trim()).filter(line => line.length > 0);
+    const specialValuesToSet = Array(SPECIAL_TABLE_END_ROW - SPECIAL_TABLE_START_ROW + 1).fill(null).map(() => Array(BL_TO_BT_COLS_COUNT).fill(''));
+    for (let i = 0; i < specialLines.length && i < specialValuesToSet.length; i++) {
+        specialValuesToSet[i][0] = specialLines[i]; // Put each line in the first column ('BL')
+    }
+    targetSheet.getRange(SPECIAL_TABLE_START_ROW, OUTPUT_COL_BL, specialValuesToSet.length, BL_TO_BT_COLS_COUNT).setValues(specialValuesToSet);
+    Logger.log(`Set Special data for ${selectedMonsterNameToSet} on ${targetSheet.getName()}.`);
+}
+
+
+/**
+ * handleAwClearing(clearedAwCells, ss, tableStartRows, ...)
+ * Helper function to centralize the logic for clearing AW-related tables, including Weapons/Special.
+ */
+function handleAwClearing(clearedAwCells, ss, tableStartRows, INPUT_COL_AW, OUTPUT_COL_AX, OUTPUT_COL_BE, OUTPUT_COL_BB, OUTPUT_COL_BD, OUTPUT_COL_AY, OUTPUT_COL_AZ, OUTPUT_COL_BA, OUTPUT_COL_BC, OUTPUT_CELL_P22_ROW, OUTPUT_CELL_P22_COL, toBoolean, WEAPONS_TABLE_START_ROW, WEAPONS_TABLE_END_ROW, SPECIAL_TABLE_START_ROW, SPECIAL_TABLE_END_ROW, BL_TO_BT_COLS_COUNT, OUTPUT_COL_BL, BESTIARY_WEAPONS_COL_INDEX, BESTIARY_SPECIAL_COL_INDEX) {
+  const allSheets = ss.getSheets();
+  for (const clearedCellInfo of clearedAwCells) {
+    const editedRow = clearedCellInfo.row;
+
+    for (const otherSheet of allSheets) {
+      if (otherSheet.getName().toUpperCase().includes("PC")) {
+        try {
+          const targetAwRange = otherSheet.getRange(editedRow, INPUT_COL_AW);
+          const targetP22Range = otherSheet.getRange(OUTPUT_CELL_P22_ROW, OUTPUT_CELL_P22_COL);
+
+          if (targetAwRange.getValue() !== "") {
+            targetAwRange.setValue("");
+            Logger.log(`Propagating AW clear to ${otherSheet.getName()}!${targetAwRange.getA1Notation()}`);
+          }
+
+          // --- Optimized Batch Update for relevant output cells (BE, BB, BD, etc.) ---
+          const firstOutputCol = OUTPUT_COL_AX;
+          const lastOutputCol = OUTPUT_COL_BE;
+          const numCols = lastOutputCol - firstOutputCol + 1;
+
+          const outputRangeStartRow = editedRow;
+          const outputBlockRange = otherSheet.getRange(outputRangeStartRow, firstOutputCol, 2, numCols);
+          let currentOutputValues = outputBlockRange.getValues();
+
+          let valuesToSet = [
+              Array(numCols).fill(''),
+              Array(numCols).fill('')
+          ];
+          // Preserve values for cells that should *not* be cleared.
+          valuesToSet[0][OUTPUT_COL_AX - firstOutputCol] = currentOutputValues[0][OUTPUT_COL_AX - firstOutputCol];
+          valuesToSet[0][OUTPUT_COL_AY - firstOutputCol] = currentOutputValues[0][OUTPUT_COL_AY - firstOutputCol];
+          valuesToSet[0][OUTPUT_COL_AZ - firstOutputCol] = currentOutputValues[0][OUTPUT_COL_AZ - firstOutputCol];
+          valuesToSet[0][OUTPUT_COL_BA - firstOutputCol] = currentOutputValues[0][OUTPUT_COL_BA - firstOutputCol];
+          valuesToSet[0][OUTPUT_COL_BC - firstOutputCol] = currentOutputValues[0][OUTPUT_COL_BC - firstOutputCol];
+
+          valuesToSet[1][OUTPUT_COL_AX - firstOutputCol] = currentOutputValues[1][OUTPUT_COL_AX - firstOutputCol];
+          valuesToSet[1][OUTPUT_COL_AY - firstOutputCol] = currentOutputValues[1][OUTPUT_COL_AY - firstOutputCol];
+          valuesToSet[1][OUTPUT_COL_AZ - firstOutputCol] = currentOutputValues[1][OUTPUT_COL_AZ - firstOutputCol];
+          valuesToSet[1][OUTPUT_COL_BA - firstOutputCol] = currentOutputValues[1][OUTPUT_COL_BA - firstOutputCol];
+          valuesToSet[1][OUTPUT_COL_BC - firstOutputCol] = currentOutputValues[1][OUTPUT_COL_BC - firstOutputCol];
+
+          outputBlockRange.setValues(valuesToSet);
+          Logger.log(`Batch cleared dynamic cells and preserved static labels for row ${editedRow} on ${otherSheet.getName()}.`);
+
+          const targetBb39Range = otherSheet.getRange(editedRow + 1, OUTPUT_COL_BB);
+          targetBb39Range.setNumberFormat('@');
+          Logger.log(`Setting ${otherSheet.getName()}!${targetBb39Range.getA1Notation()} format to Plain Text.`);
+
+          // Handle AV checkbox: if this AW was associated with an active AV, uncheck that AV.
+          const targetAvRange = otherSheet.getRange(editedRow, INPUT_COL_AV);
+          if (toBoolean(targetAvRange.getValue()) === true) {
+            targetAvRange.setValue(false);
+            Logger.log(`Unchecked AV checkbox at ${otherSheet.getName()}!${targetAvRange.getA1Notation()} due to AW clear.`);
+          }
+
+          // --- Clear Weapons Table (BL38:BT48) and Special Table (BL50:BT60) ---
+          // Note: This clears the *entire* BL range for the PC sheet,
+          // assuming that clearing an AW means no monster is selected for any of these
+          // tables on this sheet. If you need to clear only the specific monster's BL tables
+          // without affecting others on the same sheet, the logic would need to be more complex
+          // and track which BL content belongs to which AV. For "radio button" like behavior,
+          // clearing all BL content when any AW/AV is cleared or unchecked is a reasonable default.
+
+          const emptyWeaponsTable = Array(WEAPONS_TABLE_END_ROW - WEAPONS_TABLE_START_ROW + 1).fill(null).map(() => Array(BL_TO_BT_COLS_COUNT).fill(''));
+          otherSheet.getRange(WEAPONS_TABLE_START_ROW, OUTPUT_COL_BL, emptyWeaponsTable.length, BL_TO_BT_COLS_COUNT).setValues(emptyWeaponsTable);
+          Logger.log(`Cleared Weapons table on ${otherSheet.getName()} due to AW clear.`);
+
+          const emptySpecialTable = Array(SPECIAL_TABLE_END_ROW - SPECIAL_TABLE_START_ROW + 1).fill(null).map(() => Array(BL_TO_BT_COLS_COUNT).fill(''));
+          otherSheet.getRange(SPECIAL_TABLE_START_ROW, OUTPUT_COL_BL, emptySpecialTable.length, BL_TO_BT_COLS_COUNT).setValues(emptySpecialTable);
+          Logger.log(`Cleared Special table on ${otherSheet.getName()} due to AW clear.`);
+
+        } catch (err) {
+          Logger.log(`Error processing AW clear for row ${editedRow} on ${otherSheet.getName()}: ${err.message}`);
+        }
+      }
+    }
+
+    // Final P22 and Q23 update across all PC sheets after a clear operation
+    let currentActiveMonsterName = '';
+    let currentStrengthBonus = '';
+    for (const row of tableStartRows) {
+      // Check the *active* sheet to determine overall P22/Q23 state
+      if (toBoolean(sheet.getRange(row, INPUT_COL_AV).getValue()) === true) {
+        currentActiveMonsterName = sheet.getRange(row, INPUT_COL_AW).getValue();
+        const strengthVal = sheet.getRange(row, OUTPUT_COL_BB).getValue();
+        if (typeof strengthVal === 'number') {
+          if (strengthVal >= 1 && strengthVal <= 3) currentStrengthBonus = -1;
+          else if (strengthVal >= 4 && strengthVal <= 7) currentStrengthBonus = 0;
+          else if (strengthVal >= 8 && strengthVal <= 9) currentStrengthBonus = 1;
+          else if (strengthVal >= 10 && strengthVal <= 11) currentStrengthBonus = 2;
+          else if (strengthVal >= 12 && strengthVal <= 13) currentStrengthBonus = 3;
+          else if (strengthVal >= 14 && strengthVal <= 15) currentStrengthBonus = 4;
+          else if (strengthVal > 15) currentStrengthBonus = 4 + (strengthVal - 15);
+          if (currentStrengthBonus < 0) currentStrengthBonus = Math.max(1, currentStrengthBonus);
+        } else {
+          currentStrengthBonus = 0;
+        }
+        break;
+      }
+    }
+
+    for (const otherSheet of allSheets) {
+      if (otherSheet.getName().toUpperCase().includes("PC")) {
+        const p22Range = otherSheet.getRange(OUTPUT_CELL_P22_ROW, OUTPUT_CELL_P22_COL);
+        if (p22Range.getValue() !== currentActiveMonsterName) {
+          p22Range.setValue(currentActiveMonsterName);
+          Logger.log(`Final P22 update on ${otherSheet.getName()}: "${currentActiveMonsterName}"`);
+        }
+
+        const q23Range = otherSheet.getRange(OUTPUT_CELL_Q23_ROW, OUTPUT_CELL_Q23_COL);
+        if (q23Range.getValue() !== currentStrengthBonus) {
+          q23Range.setValue(currentStrengthBonus);
+          Logger.log(`Final Q23 update on ${otherSheet.getName()}: "${currentStrengthBonus}"`);
+        }
+      }
+    }
+  }
+}

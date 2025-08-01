@@ -1,0 +1,143 @@
+/**
+ * @file npcGeneration.gs
+ * @description Handles NPC spawning within a generated town.
+ */
+
+// NPC_SPRITES and NPC_ROLES are defined in npcDataHandler.gs
+// and are globally accessible to this script.
+const CITIZEN_COUNT = 10;
+// CHARACTER is defined in travelWorld.gs and is globally accessible.
+// TOWN_SIZE_DISTRICT and TOWN_BORDER_WIDTH are assumed to be defined in overworldExploration.gs and are globally accessible.
+/**
+ * Spawns NPCs within the empty cells of a generated town.
+ * There will be one of each role (Mayor, Scientist, Engineer, Chief Police, Merchant)
+ * and 10 citizens.
+ * NPCs will be bolded.
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet The target sheet.
+ * @param {number} townStartRow The top-left row for town placement.
+ * @param {number} townStartCol The top-left column for town placement.
+ * @param {number} townHeight The total height of the town.
+ * @param {number} townWidth The total width of the town.
+ */
+function spawnNPC(sheet, townStartRow, townStartCol, townHeight, townWidth) {
+  // 1. Get the entire town range and its values once for efficiency
+  const townRange = sheet.getRange(townStartRow, townStartCol, townHeight, townWidth);
+  const townValues = townRange.getValues(); // This is the 2D array representing the town area
+  const backgroundColors = townRange.getBackgrounds(); // Get existing background colors
+
+  // Get current font weights to modify them in memory
+  const fontWeights = townRange.getFontWeights();
+  
+  // Stores all *potentially* empty cells in border regions (before color check)
+  const allPotentialSpawnCells = []; 
+
+  // Find all cells within the town's border areas (between districts)
+  // These are relative coordinates within the townValues array (0-indexed)
+  const borderRowStart1 = TOWN_SIZE_DISTRICT;
+  const borderRowEnd1 = TOWN_SIZE_DISTRICT + TOWN_BORDER_WIDTH - 1;
+
+  const borderColStart1 = TOWN_SIZE_DISTRICT;
+  const borderColEnd1 = TOWN_SIZE_DISTRICT + TOWN_BORDER_WIDTH - 1;
+
+  for (let r = 0; r < townHeight; r++) {
+    for (let c = 0; c < townWidth; c++) {
+      const isHorizontalBorder = (r >= borderRowStart1 && r <= borderRowEnd1);
+      const isVerticalBorder = (c >= borderColStart1 && c <= borderColEnd1);
+
+      // Check if the cell is in *either* border region and is currently empty and not the character
+      if ((isHorizontalBorder || isVerticalBorder) &&
+          townValues[r][c] === '' &&
+          townValues[r][c] !== CHARACTER) {
+        allPotentialSpawnCells.push({ row: r, col: c });
+      }
+    }
+  }
+
+  // Shuffle the *potential* empty cells to randomize placement attempts for NPCs
+  // This ensures that when we pick from `validSpawnCells`, the choices are random.
+  for (let i = allPotentialSpawnCells.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [allPotentialSpawnCells[i], allPotentialSpawnCells[j]] = [allPotentialSpawnCells[i], allPotentialSpawnCells[j]];
+  }
+
+  // Now, filter the shuffled potential cells by background color to get only valid, available spawn points
+  const validSpawnCells = [];
+  for (const cell of allPotentialSpawnCells) {
+    const currentCellBackgroundColor = backgroundColors[cell.row][cell.col];
+    if (currentCellBackgroundColor !== '#add8e6' && currentCellBackgroundColor !== '#ffffff') {
+      validSpawnCells.push(cell);
+    }
+  }
+
+  let npcsToSpawn = [...NPC_ROLES]; // Start with fixed roles
+  for (let i = 0; i < CITIZEN_COUNT; i++) {
+    npcsToSpawn.push('Citizen'); // Add citizens as a generic role for spawning purposes
+  }
+
+  const newNpcsToSave = []; // To collect data for batch saving
+
+  let currentValidCellIndex = 0; // Pointer to the next available valid cell in validSpawnCells
+
+  // Iterate through the list of NPCs we want to spawn
+  for (const role of npcsToSpawn) {
+    // Check if there are still valid cells available
+    if (currentValidCellIndex < validSpawnCells.length) {
+      const cell = validSpawnCells[currentValidCellIndex]; // Get the next available valid cell
+
+      const npcSprite = NPC_SPRITES[Math.floor(Math.random() * NPC_SPRITES.length)];
+
+      // Update the in-memory townValues array with the NPC sprite
+      townValues[cell.row][cell.col] = npcSprite;
+      // Mark this cell for bolding in the in-memory fontWeights array
+      fontWeights[cell.row][cell.col] = 'bold';
+
+      // Generate new NPC details for this spawned NPC
+      const generatedDetails = generateNewNPCDetails(); // This function is in npcDataHandler.gs
+      const npcData = {
+        row: townStartRow + cell.row, // Store absolute row
+        col: townStartCol + cell.col, // Store absolute col
+        sprite: npcSprite,
+        name: generatedDetails.name,
+        role: role, // Use the assigned role from the loop
+        description: generatedDetails.description,
+        dialogue: generatedDetails.dialogue
+      };
+      newNpcsToSave.push(npcData); // Collect data for batch saving
+
+      currentValidCellIndex++; // Move to the next valid cell for the next NPC
+    } else {
+      // No more valid cells left for this NPC to spawn
+      console.warn(`Could not find an available valid cell for ${role}. This NPC will not be spawned.`);
+    }
+  }
+
+  // 2. Set the updated values and font weights back to the sheet in one go
+  townRange.setValues(townValues);
+  townRange.setFontWeights(fontWeights);
+
+  // 4. Store NPC data in user properties and create a time-driven trigger
+  // This queues the actual saving of NPC data for a later, separate execution.
+  if (newNpcsToSave.length > 0) {
+    try {
+      // Store the data as a JSON string
+      PropertiesService.getUserProperties().setProperty('pendingNpcSaveData', JSON.stringify(newNpcsToSave));
+      console.log('NPC data stored in PropertiesService for delayed save.');
+
+      // Create a time-driven trigger to run in 1 minute
+      ScriptApp.newTrigger('triggerDelayedNpcDataSave')
+        .timeBased()
+        .after(60 * 1000) // 60 seconds * 1000 milliseconds = 1 minute
+        .create();
+      console.log('Time-driven trigger created for delayed NPC data save.');
+    } catch (e) {
+      console.error('Failed to store NPC data or create trigger: ' + e.message);
+      // Fallback: Attempt to save immediately if trigger creation fails or for very few NPCs
+      if (newNpcsToSave.length < 50) { // Arbitrary threshold, adjust if needed
+        console.warn('Attempting immediate save due to trigger creation failure or small dataset.');
+        batchSaveNPCData(newNpcsToSave);
+      } else {
+        console.error('Too many NPCs for immediate save and trigger creation failed. Data might be lost.');
+      }
+    }
+  }
+}

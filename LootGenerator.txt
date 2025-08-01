@@ -1,0 +1,506 @@
+/**
+ * @fileoverview LootGenerator.gs
+ * This script handles the loot generation logic when various checkboxes are clicked.
+ */
+
+/**
+ * Handles the loot roll when the checkbox on "Map" or "Map SFW" sheets at AA2 is checked.
+ * It rolls 2d10, compares the result with a loot table, and outputs the corresponding loot
+ * to the inventory table. If the inventory is full, it displays a warning message.
+ *
+ * @param {GoogleAppsScript.Events.Sheets.OnEdit} e The event object from the onEdit trigger.
+ */
+function handleLootRoll(e) {
+  const sheet = e.source.getActiveSheet();
+  const range = e.range;
+
+  // Clear any previous warning message
+  sheet.getRange("E11").setValue("");
+
+  // Roll 2d10
+  const roll1 = Math.floor(Math.random() * 10) + 1; // First d10 for row
+  const roll2 = Math.floor(Math.random() * 10) + 1; // Second d10 for column
+
+  Logger.log(`--- Loot Roll Triggered (AA2) ---`);
+  Logger.log(`Sheet: ${sheet.getName()}, Trigger Range: ${range.getA1Notation()}, Value: ${e.value}`);
+  Logger.log(`Roll 1 (for Row): ${roll1}, Roll 2 (for Column): ${roll2}`);
+
+  // Get column headers (Z3:AD3) using getDisplayValues() to ensure correct string interpretation
+  const colHeadersRange = sheet.getRange("Z3:AD3");
+  const colHeaders = colHeadersRange.getDisplayValues()[0];
+  Logger.log(`Column Headers (Z3:AD3 - Display Values): ${colHeaders.join(', ')}`);
+
+  // Get row headers (Y4:Y8) using getDisplayValues() to ensure correct string interpretation
+  const rowHeadersRange = sheet.getRange("Y4:Y8");
+  const rowHeadersData = rowHeadersRange.getDisplayValues();
+  const rowHeaders = rowHeadersData.map(row => row[0]);
+  Logger.log(`Row Headers (Y4:Y8 - Display Values): ${rowHeaders.join(', ')}`);
+
+  // Get the actual loot data range (Z4:AD8)
+  const lootDataRange = sheet.getRange("Z4:AD8");
+  const lootDataValues = lootDataRange.getValues();
+  Logger.log(`Actual Loot Data (Z4:AD8 - first row): ${JSON.stringify(lootDataValues[0])}`);
+
+  let foundLoot = null;
+
+  // Determine the column index based on roll2
+  let colIndex = -1;
+  for (let i = 0; i < colHeaders.length; i++) {
+    const header = colHeaders[i].toString().trim();
+    Logger.log(`Checking Column Header: "${header}" for roll2: ${roll2}`);
+    if (header.includes("-") || header.includes("–") || header.includes("—")) {
+      const parts = header.split(/[\-–—]/).map(Number);
+      const start = parts[0];
+      const end = parts[1];
+      Logger.log(`Parsed Column Range: start=${start}, end=${end}`);
+      if (roll2 >= start && roll2 <= end) {
+        colIndex = i;
+        Logger.log(`Column match found! colIndex: ${colIndex}`);
+        break;
+      }
+    } else if (Number(header) === roll2) {
+      colIndex = i;
+      Logger.log(`Column match found (single number)! colIndex: ${colIndex}`);
+      break;
+    }
+  }
+
+  // Determine the row index based on roll1
+  let rowIndex = -1;
+  for (let i = 0; i < rowHeaders.length; i++) {
+    const header = rowHeaders[i].toString().trim();
+    Logger.log(`Checking Row Header: "${header}" for roll1: ${roll1}`);
+    if (header.includes("-") || header.includes("–") || header.includes("—")) {
+      const parts = header.split(/[\-–—]/).map(Number);
+      const start = parts[0];
+      const end = parts[1];
+      Logger.log(`Parsed Row Range: start=${start}, end=${end}`);
+      if (roll1 >= start && roll1 <= end) {
+        rowIndex = i;
+        Logger.log(`Row match found! rowIndex: ${rowIndex}`);
+        break;
+      }
+    } else if (Number(header) === roll1) {
+      rowIndex = i;
+      Logger.log(`Row match found (single number)! colIndex: ${colIndex}`); // This log should say rowIndex
+      break;
+    }
+  }
+
+  // If both row and column indices are found, get the loot item
+  if (rowIndex !== -1 && colIndex !== -1) {
+    foundLoot = lootDataValues[rowIndex][colIndex];
+    Logger.log(`Calculated rowIndex: ${rowIndex} (from roll1: ${roll1}), colIndex: ${colIndex} (from roll2: ${roll2})`);
+    Logger.log(`Found loot: "${foundLoot}"`);
+  } else {
+    Logger.log(`No matching loot found. Row Index: ${rowIndex} (from roll1: ${roll1}), Column Index: ${colIndex} (from roll2: ${roll2})`);
+  }
+
+  // --- New Logic: If foundLoot is AD4, AD5, AD6, "Roll Ammo Loot", or "Roll Weapon Loot", trigger secondary roll ---
+  const specialLootTriggers = ["AD4", "AD5", "AD6", "Roll Ammo Loot", "Roll Weapon Loot"];
+  if (specialLootTriggers.includes(foundLoot.toString().trim())) {
+    Logger.log(`Initial loot ${foundLoot} triggers a secondary roll.`);
+    if (foundLoot.toString().trim() === "Roll Weapon Loot") {
+      handleWeaponLootRoll(e); // Call new weapon loot handler
+    } else {
+      handleValidationLootRoll(e, foundLoot); // Existing ammo loot handler
+    }
+  } else {
+    // Pass foundLoot to the common placement function
+    attemptLootPlacement(sheet, foundLoot, range); // Pass range to uncheck checkbox
+  }
+}
+
+/**
+ * Handles a single-column loot roll based on a 1d6 roll.
+ * It finds loot in the specified column and attempts to place it in the inventory.
+ *
+ * @param {GoogleAppsScript.Events.Sheets.OnEdit} e The event object from the onEdit trigger.
+ * @param {string} lootColumnA1 The A1 notation of the single column loot table (e.g., "Q3:Q8").
+ */
+function handleSingleColumnLootRoll(e, lootColumnA1) {
+  Logger.log(`--- Loot Roll Triggered (${e.range.getA1Notation()}) ---`);
+  Logger.log(`Sheet: ${e.source.getActiveSheet().getName()}, Trigger Range: ${e.range.getA1Notation()}, Value: ${e.value}`);
+
+  const sheet = e.source.getActiveSheet();
+  const range = e.range;
+
+  // Clear any previous warning message
+  sheet.getRange("E11").setValue("");
+
+  // Roll 1d6
+  const roll = Math.floor(Math.random() * 6) + 1;
+  Logger.log(`1d6 Roll: ${roll} for loot table ${lootColumnA1}`);
+
+  const lootRange = sheet.getRange(lootColumnA1);
+  const lootValues = lootRange.getValues(); // Get all values from the single column
+
+  let foundLoot = null;
+
+  // Ensure roll is within the 1-6 range corresponding to 0-indexed rows 0-5
+  if (roll >= 1 && roll <= 6) {
+    foundLoot = lootValues[roll - 1][0]; // [0] because it's a single column
+    Logger.log(`Found loot: "${foundLoot}" for roll ${roll} in ${lootColumnA1}`);
+  } else {
+    Logger.log(`Roll ${roll} (1d6) is outside the 1-6 range for table ${lootColumnA1}. No loot found.`);
+  }
+
+  // --- NEW LOGIC: If roll is 6 and the found loot is "Roll Weapon Loot", trigger secondary roll ---
+  if (roll === 6 && foundLoot && foundLoot.toString().trim().toLowerCase() === "roll weapon loot") {
+    Logger.log(`Roll of 6 resulted in "Roll Weapon Loot". Triggering handleWeaponLootRoll.`);
+    handleWeaponLootRoll(e);
+    return; // Exit after calling handleWeaponLootRoll, as it handles placement
+  }
+
+  // Pass foundLoot to the common placement function
+  attemptLootPlacement(sheet, foundLoot, range); // Pass range to uncheck checkbox
+}
+
+/**
+ * Handles the secondary loot roll on the "Validation" sheet (G94:K119)
+ * when the initial AA2 roll results in "AD4", "AD5", or "AD6", or "Roll Ammo Loot".
+ *
+ * @param {GoogleAppsScript.Events.Sheets.OnEdit} e The event object from the onEdit trigger.
+ * @param {string} initialLootResult The result from the initial AA2 roll (e.g., "AD4").
+ */
+function handleValidationLootRoll(e, initialLootResult) {
+  Logger.log(`--- Secondary Loot Roll Triggered (Validation Sheet - Ammo Loot) ---`);
+  Logger.log(`Initial AA2 result: ${initialLootResult}`);
+
+  const mainSheet = e.source.getActiveSheet(); // The sheet where the AA2 checkbox was clicked
+  const validationSheet = e.source.getSheetByName("Validation");
+  if (!validationSheet) {
+    Logger.log("Error: 'Validation' sheet not found.");
+    attemptLootPlacement(mainSheet, null, e.range); // Fallback to unchecking checkbox
+    return;
+  }
+
+  // Roll 1d25 for the primary roll (now corresponds to Roll2 column in new table structure)
+  const roll_d25 = Math.floor(Math.random() * 25) + 1;
+  Logger.log(`Primary Roll (d25 for Validation Roll2 column): ${roll_d25}`);
+
+  // Fetching the entire G94:K119 range based on new table structure
+  const lootTableValues = validationSheet.getRange("G94:K119").getValues();
+
+  let finalLootEntry = null;
+
+  // Iterate through all rows in the Validation sheet loot table, starting from index 1 to skip headers
+  for (let i = 1; i < lootTableValues.length; i++) { // Start loop from 1
+    const row = lootTableValues[i];
+    const roll2Header = row[0].toString().trim(); // Column G (Roll2) is now index 0
+
+    Logger.log(`[Validation Lookup] Checking row ${i}: Roll2 Header="${roll2Header}" (vs ${roll_d25})`);
+
+    let rollMatch = false;
+
+    // Check Roll2 match (now the primary match)
+    if (roll2Header.includes("-") || roll2Header.includes("–") || roll2Header.includes("—")) {
+      const parts = roll2Header.split(/[\-–—]/).map(Number);
+      if (roll_d25 >= parts[0] && roll_d25 <= parts[1]) {
+        rollMatch = true;
+      }
+    } else if (roll2Header !== "" && Number(roll2Header) === roll_d25) { // Direct match for single number, ensure it's not blank
+      rollMatch = true;
+    }
+    Logger.log(`[Validation Lookup] Roll Match: ${rollMatch}`);
+
+
+    if (rollMatch) {
+      finalLootEntry = row;
+      Logger.log(`Exact Validation sheet entry found: ${JSON.stringify(finalLootEntry)}`);
+      break; // Found the matching row, exit loop
+    }
+  }
+
+  let finalLoot = null;
+  if (finalLootEntry) {
+    // Extract Caliber (index 1), Type (index 2), Cost (index 3) based on new table structure
+    const caliber = finalLootEntry[1];
+    const type = finalLootEntry[2];
+    const cost = finalLootEntry[3];
+    finalLoot = `${type} (${caliber}, ${cost})`; // Combine into a display string
+    Logger.log(`Final combined loot from Validation sheet (Ammo): "${finalLoot}"`);
+  } else {
+    Logger.log("Could not find a specific loot entry in Validation sheet matching the roll (Ammo).");
+    finalLoot = null;
+  }
+
+  // Place the final loot into the inventory
+  attemptLootPlacement(mainSheet, finalLoot, e.range);
+}
+
+/**
+ * Handles the secondary loot roll for Weapon Loot on the "Validation" sheet (K51:M151).
+ *
+ * @param {GoogleAppsScript.Events.Sheets.OnEdit} e The event object from the onEdit trigger.
+ */
+function handleWeaponLootRoll(e) {
+  Logger.log(`--- Secondary Loot Roll Triggered (Validation Sheet - Weapon Loot) ---`);
+
+  const mainSheet = e.source.getActiveSheet();
+  const validationSheet = e.source.getSheetByName("Validation");
+  if (!validationSheet) {
+    Logger.log("Error: 'Validation' sheet not found for weapon loot.");
+    attemptLootPlacement(mainSheet, null, e.range); // Fallback to unchecking checkbox
+    return;
+  }
+
+  let roll_d100 = Math.floor(Math.random() * 100) + 1;
+  Logger.log(`Initial 1d100 roll for Weapon Loot: ${roll_d100}`);
+
+  const weaponLootTableValues = validationSheet.getRange("K51:M151").getValues();
+
+  let selectedLootName = null;
+  let selectedLootPrice = null;
+
+  // Function to find loot based on a given roll
+  const findLootByRoll = (roll) => {
+    // Start from index 1 to skip headers for the weapon loot table as well
+    for (let i = 1; i < weaponLootTableValues.length; i++) {
+      const row = weaponLootTableValues[i];
+      const rollHeader = row[0].toString().trim(); // Column K
+
+      let match = false;
+      if (rollHeader.includes("-") || rollHeader.includes("–") || rollHeader.includes("—")) {
+        const parts = rollHeader.split(/[\-–—]/).map(Number);
+        if (roll >= parts[0] && roll <= parts[1]) {
+          match = true;
+        }
+      } else if (Number(rollHeader) === roll) {
+        match = true;
+      }
+
+      if (match) {
+        // Column L is index 1, Column M is index 2 in the fetched row array
+        return { name: row[1], price: row[2] };
+      }
+    }
+    return null; // No match found
+  };
+
+  let lootResult = findLootByRoll(roll_d100);
+
+  if (roll_d100 === 100 && lootResult) {
+    Logger.log(`Roll was 100. Triggering re-roll for Weapon Loot.`);
+    let reRoll_d100 = Math.floor(Math.random() * 100) + 1;
+    Logger.log(`Re-roll result: ${reRoll_d100}`);
+
+    let reRolledLootResult = findLootByRoll(reRoll_d100);
+
+    if (reRolledLootResult) {
+      selectedLootName = reRolledLootResult.name.toString().replace("Destroyed ", "").trim();
+      // Price / 10% means Price * 0.1
+      selectedLootPrice = parseFloat(reRolledLootResult.price) * 0.1;
+      Logger.log(`Processed Re-rolled Loot: Name="${selectedLootName}", Price=${selectedLootPrice}`);
+    } else {
+      Logger.log("Re-roll did not find a valid loot entry.");
+      // Fallback to original loot if re-roll fails, or set to null if preferred
+      selectedLootName = lootResult.name;
+      selectedLootPrice = lootResult.price;
+    }
+  } else if (lootResult) {
+    selectedLootName = lootResult.name;
+    selectedLootPrice = lootResult.price;
+  } else {
+    Logger.log("Initial roll did not find a valid loot entry.");
+  }
+
+  let finalLoot = null;
+  if (selectedLootName !== null && selectedLootPrice !== null) {
+    finalLoot = `${selectedLootName} (${selectedLootPrice} Tn)`;
+    Logger.log(`Final combined loot for Weapon Loot: "${finalLoot}"`);
+  } else {
+    Logger.log("No valid Weapon Loot could be determined.");
+  }
+
+  // Place the final loot into the inventory
+  attemptLootPlacement(mainSheet, finalLoot, e.range);
+}
+
+
+/**
+ * Common function to attempt placing found loot into the inventory tables.
+ * This handles the logic for all loot sources (AA2, Q1, S1, U1, W1).
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet The active sheet.
+ * @param {any} foundLoot The loot item found (can be null or empty).
+ * @param {GoogleAppsScript.Spreadsheet.Range} triggerRange The checkbox range that triggered the event, used for unchecking.
+ */
+function attemptLootPlacement(sheet, foundLoot, triggerRange) {
+  Logger.log(`[attemptLootPlacement] - Starting with foundLoot: "${foundLoot}"`);
+  // --- Performance Improvement: Exit early if no valid loot is found ---
+  if (foundLoot === null || foundLoot === "" || foundLoot.toString().trim() === "") {
+      Logger.log("No valid loot found, unchecking checkbox and exiting early.");
+      triggerRange.setValue(false); // Uncheck the checkbox
+      Logger.log(`--- Loot Roll Complete ---`);
+      Logger.log(`[END] attemptLootPlacement function execution.`);
+      return; // Exit the function
+  }
+  // --- End Performance Improvement ---
+
+
+  const inventoryRange1 = sheet.getRange("E13:F17");
+  const inventoryValues1 = inventoryRange1.getValues();
+  const inventoryRange2 = sheet.getRange("H13:I17");
+  const inventoryValues2 = sheet.getRange("H13:I17").getValues(); // Get values for content check
+  const inventoryRange3 = sheet.getRange("K13:L17");
+  const inventoryValues3 = sheet.getRange("K13:L17").getValues(); // Get values for content check
+
+  Logger.log(`Current Inventory 1 (E13:F17) values: ${JSON.stringify(inventoryValues1)}`);
+  Logger.log(`Current Inventory 2 (H13:I17) values: ${JSON.stringify(inventoryValues2)}`);
+  Logger.log(`Current Inventory 3 (K13:L17) values: ${JSON.stringify(inventoryValues3)}`);
+
+
+  let placed = false;
+
+  // --- Try to place in Inventory 1 (E13:F17) - check for empty value ---
+  for (let r = 0; r < inventoryValues1.length; r++) { // Iterate through rows (0 to 4)
+    for (let c = 0; c < inventoryValues1[r].length; c++) { // Iterate through columns (0 to 1, i.e., E and F)
+      // Check for empty cells by value
+      if (inventoryValues1[r][c] === "" || inventoryValues1[r][c] === null || inventoryValues1[r][c].toString().trim() === "") {
+        // Found an empty cell, place the loot here
+        sheet.getRange(13 + r, 5 + c).setValue(foundLoot); // 13 is starting row, 5 is column E (index 5)
+        placed = true;
+        Logger.log(`Loot placed in cell ${String.fromCharCode(69 + c)}${13 + r} (Inventory 1) with value: "${foundLoot}"`);
+        Logger.log(`PLACED FLAG set to TRUE after Inventory 1 check.`);
+        break; // Exit inner loop (columns)
+      }
+    }
+    if (placed) {
+      break; // Exit outer loop (rows) if loot was placed
+    }
+  }
+
+  // --- If not placed, try to place in Inventory 2 (H13:I17) - check for black/white background AND empty value ---
+  if (!placed) {
+    Logger.log("Inventory 1 full. Checking Inventory 2 (H13:I17) for black/white *empty* cells.");
+
+    const inventory2Backgrounds = sheet.getRange("H13:I17").getBackgrounds();
+
+    for (let r = 0; r < inventoryValues2.length; r++) { // Iterate through rows (0 to 4)
+      for (let c = 0; c < inventoryValues2[r].length; c++) { // Iterate through columns (0 to 1, i.e., H and I)
+        const cellColor = inventory2Backgrounds[r][c];
+        const cellValue = inventoryValues2[r][c]; // Get cell value for emptiness check
+        const isBlackOrWhite = (cellColor === "#000000" || cellColor === "#ffffff");
+        const isEmpty = (cellValue === "" || cellValue === null || cellValue.toString().trim() === "");
+
+        Logger.log(`Inv2 Cell H${13+r},${c}: Color="${cellColor}", Value="${cellValue}". Is black/white? ${isBlackOrWhite}. Is empty? ${isEmpty}. Available? ${isBlackOrWhite && isEmpty}`);
+
+        // A cell is considered 'available' if its background IS black or white AND it is empty
+        if (isBlackOrWhite && isEmpty) {
+          sheet.getRange(13 + r, 8 + c).setValue(foundLoot); // 13 is starting row, 8 is column H (index 8)
+          placed = true;
+          Logger.log(`Loot placed in cell ${String.fromCharCode(72 + c)}${13 + r} (Inventory 2) with value: "${foundLoot}" (previous color: ${cellColor})`);
+          Logger.log(`PLACED FLAG set to TRUE after Inventory 2 check.`);
+          break; // Exit inner loop (columns)
+        }
+      }
+      if (placed) {
+        break; // Exit outer loop (rows) if loot was placed
+      }
+    }
+  }
+
+  // --- If not placed, try to place in Inventory 3 (K13:L17) - check for black/white background AND empty value ---
+  if (!placed) {
+    Logger.log("Inventory 2 full (or no black/white empty cells found for placement). Checking Inventory 3 (K13:L17) for black/white *empty* cells.");
+
+    const inventory3Backgrounds = sheet.getRange("K13:L17").getBackgrounds(); // Get backgrounds for third inventory
+
+    for (let r = 0; r < inventoryValues3.length; r++) { // Iterate through rows (0 to 4)
+      for (let c = 0; c < inventoryValues3[r].length; c++) { // Iterate through columns (0 to 1, i.e., K and L)
+        const cellColor = inventory3Backgrounds[r][c];
+        const cellValue = inventoryValues3[r][c]; // Get cell value for emptiness check
+        const isBlackOrWhite = (cellColor === "#000000" || cellColor === "#ffffff");
+        const isEmpty = (cellValue === "" || cellValue === null || cellValue.toString().trim() === "");
+
+        Logger.log(`Inv3 Cell K${13+r},${c}: Color="${cellColor}", Value="${cellValue}". Is black/white? ${isBlackOrWhite}. Is empty? ${isEmpty}. Available? ${isBlackOrWhite && isEmpty}`);
+
+        // A cell is considered 'available' if its background IS black or white AND it is empty
+        if (isBlackOrWhite && isEmpty) {
+          sheet.getRange(13 + r, 11 + c).setValue(foundLoot); // 13 is starting row, 11 is column K (index 11)
+          placed = true;
+          Logger.log(`Loot placed in cell ${String.fromCharCode(75 + c)}${13 + r} (Inventory 3) with value: "${foundLoot}" (previous color: ${cellColor})`);
+          Logger.log(`PLACED FLAG set to TRUE after Inventory 3 check.`);
+          break; // Exit inner loop (columns)
+        }
+      }
+      if (placed) {
+        break; // Exit outer loop (rows) if loot was placed
+      }
+    }
+  }
+
+
+  // --- Check for "Bag Full" Warning ---
+  if (!placed) {
+    Logger.log("Loot not placed after checking all inventory tables. Determining 'Bag Full' status.");
+    let bagFullWarning = false;
+
+    // Check if Inventory 1 is truly full by value (no empty string/null cells)
+    let inv1IsFullByValue = true;
+    for (let r = 0; r < inventoryValues1.length; r++) {
+      for (let c = 0; c < inventoryValues1[r].length; c++) {
+        if (inventoryValues1[r][c] === "" || inventoryValues1[r][c] === null || inventoryValues1[r][c].toString().trim() === "") {
+          inv1IsFullByValue = false;
+          break;
+        }
+      }
+      if (!inv1IsFullByValue) break;
+    }
+    Logger.log(`Warning Logic: Inventory 1 is full (by value): ${inv1IsFullByValue}`);
+
+    // Check if Inventory 2 has NO available black/white empty cells for placement (meaning it's full by its criteria)
+    let inv2NoAvailableBWEmptySlots = true; // True if NO black/white AND empty cells are found
+    const inventory2Backgrounds = sheet.getRange("H13:I17").getBackgrounds(); // Re-fetch for consistency
+    for (let r = 0; r < inventory2Backgrounds.length; r++) {
+      for (let c = 0; c < inventory2Backgrounds[r].length; c++) {
+        const cellColor = inventory2Backgrounds[r][c];
+        const cellValue = sheet.getRange(13 + r, 8 + c).getValue(); // Fetch specific cell value for check
+        // If any cell IS black or white AND IS empty, then there's an available slot, so it's NOT 'full' by color+value
+        if ((cellColor === "#000000" || cellColor === "#ffffff") && (cellValue === "" || cellValue === null || cellValue.toString().trim() === "")) {
+          inv2NoAvailableBWEmptySlots = false; // Found an available slot
+          break;
+        }
+      }
+      if (!inv2NoAvailableBWEmptySlots) break;
+    }
+    Logger.log(`Warning Logic: Inventory 2 has no black/white empty cells (full by color+value criteria): ${inv2NoAvailableBWEmptySlots}`);
+
+    // Check if Inventory 3 has NO available black/white empty cells for placement (meaning it's full by its criteria)
+    let inv3NoAvailableBWEmptySlots = true; // True if NO black/white AND empty cells are found
+    const inventory3Backgrounds = sheet.getRange("K13:L17").getBackgrounds(); // Re-fetch for consistency
+    for (let r = 0; r < inventory3Backgrounds.length; r++) {
+      for (let c = 0; c < inventory3Backgrounds[r].length; c++) {
+        const cellColor = inventory3Backgrounds[r][c];
+        const cellValue = sheet.getRange(13 + r, 11 + c).getValue(); // Fetch specific cell value for check
+        // If any cell IS black or white AND IS empty, then there's an available slot, so it's NOT 'full' by color+value
+        if ((cellColor === "#000000" || cellColor === "#ffffff") && (cellValue === "" || cellValue === null || cellValue.toString().trim() === "")) {
+          inv3NoAvailableBWEmptySlots = false; // Found an available slot
+          break;
+        }
+      }
+      if (!inv3NoAvailableBWEmptySlots) break;
+    }
+    Logger.log(`Warning Logic: Inventory 3 has no black/white empty cells (full by color+value criteria): ${inv3NoAvailableBWEmptySlots}`);
+
+
+    // The bag is full only if ALL three inventory tables are full by their respective criteria
+    if (inv1IsFullByValue && inv2NoAvailableBWEmptySlots && inv3NoAvailableBWEmptySlots) {
+      bagFullWarning = true;
+    }
+    Logger.log(`Overall Bag Full Warning Status: ${bagFullWarning}`);
+
+    if (bagFullWarning) {
+      sheet.getRange("E11").setValue("Your bag is full! Please upgrade your bag or drop some items to make space");
+      Logger.log("Bag is full warning displayed.");
+    } else {
+      Logger.log("Bag is not full according to all criteria. No warning displayed.");
+    }
+  }
+
+  // Uncheck the checkbox after processing the roll
+  triggerRange.setValue(false); // Uncheck the checkbox that triggered the event
+  Logger.log(`--- Loot Roll Complete ---`);
+  Logger.log(`[END] attemptLootPlacement function execution.`);
+}

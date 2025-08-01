@@ -1,0 +1,21 @@
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+
+  // Existing 'CthulhuTech Map' menu
+  ui.createMenu('CthulhuTech Map')
+      .addItem('Start Incremental Map Drawing', 'setupMapDrawingTrigger')
+      .addItem('Reset Map Drawing Progress', 'resetMapDrawingProgress')
+      .addItem('Adjust Sheet Dimensions (After Map is Drawn)', 'adjustSheetDimensions')
+      .addItem('Delete Map Drawing Triggers', 'deleteMapDrawingTrigger')
+      .addToUi();
+
+  // New '𝕲 Control' menu
+  ui.createMenu('𝕲 Control')
+      .addItem('Open Directional Control', 'openDirectionalControlDialog')
+      .addToUi();
+}
+
+function openDirectionalControlDialog() {
+  // Correct: Call the global function directly
+  showDirectionalControlDialog();
+}

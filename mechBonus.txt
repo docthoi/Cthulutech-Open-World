@@ -1,0 +1,152 @@
+/**
+ * A helper function to parse a string that might contain a number, a "+N" format,
+ * "N (+X damage)" format, or include leading/trailing non-numeric characters like backticks.
+ * It returns the numerical value.
+ * @param {string} valueString The string to parse.
+ * @returns {number} The parsed numerical value, or 0 if parsing fails.
+ */
+function parseMechValue(valueString) {
+  if (typeof valueString !== 'string') {
+    return 0;
+  }
+
+  // First, clean the string: remove leading/trailing whitespace and backticks
+  valueString = valueString.trim().replace(/`/g, '');
+
+  // Case 1: "+N" format (e.g., "+3")
+  if (valueString.startsWith('+')) {
+    const num = parseInt(valueString.substring(1), 10);
+    return isNaN(num) ? 0 : num;
+  }
+
+  // Case 2: "N (+X damage)" format (e.g., "11 (+2 damage)")
+  const match = valueString.match(/^(\d+)\s*\(.*\)$/);
+  if (match && match[1]) {
+    const num = parseInt(match[1], 10);
+    return isNaN(num) ? 0 : num;
+  }
+
+  // Case 3: Simple number
+  const num = parseInt(valueString, 10);
+  return isNaN(num) ? 0 : num;
+}
+
+/**
+ * Handles the application and reversion of mech stats bonuses when D96 is edited.
+ * This function reads values from specific 'mech stats' cells,
+ * parses them, and adds/subtracts them to/from designated 'PC' sheet cells.
+ * It uses ScriptProperties to store the last applied bonuses for proper reversion.
+ * @param {GoogleAppsScript.Events.Sheets.OnEdit} e The event object from the onEdit trigger.
+ * @returns {boolean} True if this handler processed the edit, false otherwise.
+ */
+function handleMechBonusEdit(e) {
+  const sheet = e.source.getActiveSheet();
+  const range = e.range;
+  const a1Notation = range.getA1Notation();
+  const newValue = e.value;
+
+  // Only trigger if the edit is on D96 of a "PC" sheet
+  if (!sheet.getName().startsWith("PC") || a1Notation !== "D96") {
+    return false;
+  }
+
+  const mechStatsMap = {
+    W97: "E16",
+    AB97: "E18",
+    AH97: "E20",
+    AM97: "V16",
+    AR97: "V17"
+  };
+
+  const scriptProperties = PropertiesService.getScriptProperties();
+  let lastAppliedMechValues = {};
+
+  try {
+    const storedValues = scriptProperties.getProperty('lastAppliedMechValues');
+    if (storedValues) {
+      lastAppliedMechValues = JSON.parse(storedValues);
+    }
+  } catch (err) {
+    Logger.log(`Error parsing stored properties: ${err.message}. Resetting stored values.`);
+    lastAppliedMechValues = {};
+    scriptProperties.deleteProperty('lastAppliedMechValues'); // Clear corrupted property
+  }
+
+  try {
+    // Scenario 1: D96 was cleared or set to an empty value
+    if (newValue === undefined || newValue === "") {
+      Logger.log("D96 cleared. Reverting previously applied mech bonuses.");
+      for (const mechCell in mechStatsMap) {
+        const targetCell = mechStatsMap[mechCell];
+        const lastAppliedValue = lastAppliedMechValues[mechCell]; // Get stored value, can be 0 or undefined
+
+        // Changed condition: process if it's a number, including 0
+        if (typeof lastAppliedValue === 'number' && !isNaN(lastAppliedValue)) {
+          const currentTargetValue = parseInt(sheet.getRange(targetCell).getValue(), 10);
+          const newTargetValue = (isNaN(currentTargetValue) ? 0 : currentTargetValue) - lastAppliedValue;
+          sheet.getRange(targetCell).setValue(newTargetValue);
+          Logger.log(`Mech Reversion: Subtracted ${lastAppliedValue} (previously from ${mechCell}) from ${targetCell}. New value: ${newTargetValue}`);
+        } else {
+          Logger.log(`Mech Reversion: No valid previous value stored for ${mechCell}. Skipping subtraction.`);
+        }
+      }
+      scriptProperties.deleteProperty('lastAppliedMechValues'); // Clear all stored properties
+      return true;
+    }
+    // Scenario 2: D96 was edited to a non-empty value (either new or changed)
+    else {
+      Logger.log(`D96 edited to: '${newValue}'. Applying/updating mech bonuses.`);
+
+      // Step 1: Revert any previously applied bonuses *before* applying new ones
+      for (const mechCell in mechStatsMap) {
+        const targetCell = mechStatsMap[mechCell];
+        const lastAppliedValue = lastAppliedMechValues[mechCell]; // Get stored value, can be 0 or undefined
+
+        // Changed condition: process if it's a number, including 0
+        if (typeof lastAppliedValue === 'number' && !isNaN(lastAppliedValue)) {
+          const currentTargetValue = parseInt(sheet.getRange(targetCell).getValue(), 10);
+          const newTargetValue = (isNaN(currentTargetValue) ? 0 : currentTargetValue) - lastAppliedValue;
+          sheet.getRange(targetCell).setValue(newTargetValue);
+          Logger.log(`Mech Clear (pre-apply): Subtracted ${lastAppliedValue} (previously from ${mechCell}) from ${targetCell}. New value: ${newTargetValue}`);
+        }
+      }
+
+      // Step 2: Apply the new bonuses and store them
+      let currentMechValuesToStore = {};
+      for (const mechCell in mechStatsMap) {
+        const targetCell = mechStatsMap[mechCell];
+
+        const mechValueRaw = sheet.getRange(mechCell).getDisplayValue();
+        const mechValue = parseMechValue(mechValueRaw);
+
+        // Changed condition: process if it's a number, including 0
+        if (typeof mechValue === 'number' && !isNaN(mechValue)) {
+          const currentTargetValue = parseInt(sheet.getRange(targetCell).getValue(), 10);
+          const newTargetValue = (isNaN(currentTargetValue) ? 0 : currentTargetValue) + mechValue;
+          sheet.getRange(targetCell).setValue(newTargetValue);
+          currentMechValuesToStore[mechCell] = mechValue; // Store the value that was just applied
+          Logger.log(`Mech Apply: Added ${mechValue} from ${mechCell} to ${targetCell}. New value: ${newTargetValue}`);
+        } else {
+          Logger.log(`Mech Apply: Could not parse value from ${mechCell} ('${mechValueRaw}'). Skipping addition.`);
+          currentMechValuesToStore[mechCell] = 0; // Store 0 if not applied or unparseable for consistent state
+        }
+      }
+
+      // AW97 is read but not added to another cell based on the request.
+      const aw97ValueRaw = sheet.getRange("AW97").getDisplayValue();
+      const aw97Value = parseMechValue(aw97ValueRaw);
+      // Changed condition: process if it's a number, including 0
+      if (typeof aw97Value === 'number' && !isNaN(aw97Value)) {
+        Logger.log(`Mech Bonus: AW97 contains value ${aw97Value}. (Not currently mapped to an addition target)`);
+      }
+      currentMechValuesToStore["AW97"] = aw97Value; // Store AW97 value as well
+
+      // Store the current set of applied values using PropertiesService
+      scriptProperties.setProperty('lastAppliedMechValues', JSON.stringify(currentMechValuesToStore));
+      return true;
+    }
+  } catch (err) {
+    Logger.log(`Error in handleMechBonusEdit: ${err.message}`);
+    return false;
+  }
+}

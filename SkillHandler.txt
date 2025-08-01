@@ -1,0 +1,241 @@
+/**
+ * Handles the population of skills and their expertise based on the selected profession in a PC sheet.
+ * This function is intended to be called from the main onEdit trigger.
+ *
+ * @param {GoogleAppsScript.Events.SheetsOnEdit} e The event object from the onEdit trigger.
+ * @returns {boolean} True if the skill population was handled, false otherwise.
+ */
+function handleProfessionSkillPopulation(e) {
+  const sheet = e.source.getActiveSheet(); // The currently edited sheet (e.g., a "PC" sheet)
+  const range = e.range;
+
+  // Check if the edited sheet is a "PC" sheet and the edited cell is Z2 (the profession dropdown)
+  if (sheet.getName().startsWith("PC") && range.getA1Notation() === "Z2") {
+    const selectedProfession = e.value; // Get the new value from the dropdown (e.g., "Tager")
+    Logger.log(`[handleProfessionSkillPopulation] Selected Profession: '${selectedProfession}' on sheet '${sheet.getName()}'`);
+
+    // Define the target ranges for clearing
+    const cellsToClear = ["P28:P43", "Y28:Y43", "V28:V43", "AE30:AO35", "AP30:AT31"];
+
+    // If Z2 is cleared (e.value is empty or null), clear the dependent cells
+    if (!selectedProfession) {
+      cellsToClear.forEach(rangeA1 => {
+        sheet.getRange(rangeA1).clearContent();
+      });
+      Logger.log("Z2 cleared. Dependent skill cells on PC sheet have been cleared.");
+      return true; // Exit after clearing
+    }
+
+    // --- 1. Get Lookup Tables from Validation Sheet ---
+    const validationSheet = e.source.getSheetByName("Validation");
+    if (!validationSheet) {
+      sheet.getRange("P28").setValue("Error: 'Validation' sheet not found for lookups.");
+      Logger.log(`[handleProfessionSkillPopulation] Error: 'Validation' sheet not found.`);
+      return true;
+    }
+
+    // A. Expertise Lookup Table (B2:C6)
+    const expertiseLookupRange = validationSheet.getRange("B2:C6");
+    const expertiseLookupValues = expertiseLookupRange.getValues();
+
+    const expertiseMap = {};
+    const expertiseLabelsSortedByLength = [];
+    for (let i = 0; i < expertiseLookupValues.length; i++) {
+      const fullExpertiseText = expertiseLookupValues[i][0] ?
+        String(expertiseLookupValues[i][0]).trim() : '';
+
+      let cleanLabelForKey = '';
+      if (fullExpertiseText) {
+        // FIX: Corrected the regex character class from 'a-zA2D' to 'a-zA-Z'
+        const match = fullExpertiseText.match(/^([a-zA-Z]+)/);
+        if (match && match[1]) {
+          cleanLabelForKey = match[1].toLowerCase();
+        } else {
+          cleanLabelForKey = fullExpertiseText.split(' ')[0].toLowerCase();
+        }
+      }
+
+      if (cleanLabelForKey) {
+        expertiseMap[cleanLabelForKey] = fullExpertiseText;
+        expertiseLabelsSortedByLength.push(cleanLabelForKey);
+      }
+    }
+    expertiseLabelsSortedByLength.sort((a, b) => b.length - a.length);
+    Logger.log(`[handleProfessionSkillPopulation] Built Expertise Map: ${JSON.stringify(expertiseMap)}`);
+    Logger.log(`[handleProfessionSkillPopulation] Sorted Expertise Labels for lookup: ${expertiseLabelsSortedByLength.join(', ')}`);
+
+    // B. Skill-Attribute Lookup Table (F122:G170)
+    const skillAttributeLookupRange = validationSheet.getRange("F122:G170");
+    const skillAttributeLookupValues = skillAttributeLookupRange.getValues();
+    const skillAttributeMap = {};
+    for (let i = 0; i < skillAttributeLookupValues.length; i++) {
+      const skillName = skillAttributeLookupValues[i][0] ?
+        String(skillAttributeLookupValues[i][0]).trim().toLowerCase() : '';
+      const attribute = skillAttributeLookupValues[i][1] ? String(skillAttributeLookupValues[i][1]).trim() : '';
+      Logger.log(`[handleProfessionSkillPopulation DEBUG] Mapping: SkillName (key): '${skillName}', Attribute (value): '${attribute}'`);
+      if (skillName) {
+        skillAttributeMap[skillName] = attribute;
+      }
+    }
+    Logger.log(`[handleProfessionSkillPopulation] Built Skill-Attribute Map: ${JSON.stringify(skillAttributeMap)}`);
+
+    // --- 2. Get Profession and Skill Data from "Profession" Sheet ---
+    const professionSheet = e.source.getSheetByName("Profession");
+    if (!professionSheet) {
+      sheet.getRange("P28").setValue("Error: 'Profession' sheet not found for skill lookup.");
+      Logger.log(`[handleProfessionSkillPopulation] Error: 'Profession' sheet not found.`);
+      return true;
+    }
+
+    const lookupRange = professionSheet.getRange("A2:H28");
+    const lookupValues = lookupRange.getValues();
+    Logger.log(`[handleProfessionSkillPopulation] Retrieved ${lookupValues.length} rows from Profession!A2:H28.`);
+
+    let skillsAndExpertiseToPopulate = [];
+    let specialSkillsToPopulate = []; // New array for special skills
+    let professionFound = false;
+    for (let i = 0; i < lookupValues.length; i++) {
+      const rowData = lookupValues[i];
+      const professionNameInColumnA = rowData[0];
+      const skillContentInColumnH = rowData[7];
+
+      if (professionNameInColumnA && String(professionNameInColumnA).trim().toLowerCase() === selectedProfession.toString().trim().toLowerCase()) {
+        professionFound = true;
+        Logger.log(`[handleProfessionSkillPopulation] Found profession '${selectedProfession}' in Profession!A${i+2}.`);
+
+        if (!skillContentInColumnH || String(skillContentInColumnH).trim() === '') {
+          skillsAndExpertiseToPopulate.push({
+            skillName: "Invalid Skills, please fix: Empty skill data",
+            expertiseValue: ""
+          });
+          Logger.log(`[handleProfessionSkillPopulation] Skill data for '${selectedProfession}' is empty.`);
+        } else {
+          const rawSkills = String(skillContentInColumnH).trim().split('\n')
+            .map(skill => skill.trim())
+            .filter(skill => skill !== "");
+          Logger.log(`[handleProfessionSkillPopulation] Raw skills extracted for '${selectedProfession}': ${JSON.stringify(rawSkills)}`);
+
+          for (const rawSkill of rawSkills) {
+            const parts = rawSkill.split(':');
+            let skillName = rawSkill;
+            let expertiseString = '';
+            let displayedExpertise = '';
+            if (parts.length >= 2) {
+              skillName = parts[0].trim();
+              expertiseString = parts[1].trim();
+              Logger.log(`[handleProfessionSkillPopulation] Processing skill: '${rawSkill}' -> SkillName: '${skillName}', ExpertiseString: '${expertiseString}'`);
+
+              let foundMatch = false;
+              const expertiseStringLower = expertiseString.toLowerCase();
+              for (const label of expertiseLabelsSortedByLength) {
+                Logger.log(`[handleProfessionSkillPopulation] Attempting expertise match: '${expertiseStringLower}' includes '${label}'? -> ${expertiseStringLower.includes(label)}`);
+                if (expertiseStringLower.includes(label)) {
+                  displayedExpertise = expertiseMap[label];
+                  foundMatch = true;
+                  Logger.log(`[handleProfessionSkillPopulation] MATCH FOUND: Label '${label}' matched for '${expertiseString}'. Displayed expertise: '${displayedExpertise}'`);
+                  break;
+                }
+              }
+
+              if (!foundMatch) {
+                const firstWordOfExpertise = expertiseString.split(' ')[0].toLowerCase();
+                Logger.log(`[handleProfessionSkillPopulation] Fallback expertise check: First word of expertise '${firstWordOfExpertise}'. Is it in map? -> ${expertiseMap[firstWordOfExpertise] !== undefined}`);
+                if (expertiseMap[firstWordOfExpertise] !== undefined) {
+                  displayedExpertise = expertiseMap[firstWordOfExpertise];
+                  Logger.log(`[handleProfessionSkillPopulation] Fallback expertise match: Matched first word '${firstWordOfExpertise}'. Displayed expertise: '${displayedExpertise}'`);
+                } else {
+                  displayedExpertise = "Invalid Expertise";
+                  Logger.log(`[handleProfessionSkillPopulation] FALLBACK FAILED: No expertise match found for expertise string '${expertiseString}'. Setting to 'Invalid Expertise'.`);
+                }
+              }
+            } else {
+              // Handle skills without a colon (no explicit expertise)
+              displayedExpertise = "";
+              Logger.log(`[handleProfessionSkillPopulation] Skill '${rawSkill}' has no colon. Expertise set to blank.`);
+            }
+
+            // Check for special skills and push to appropriate array
+            if (skillName.startsWith("Language") || skillName.startsWith("Regional Knowledge")) {
+              specialSkillsToPopulate.push({
+                skillName: skillName,
+                expertiseValue: displayedExpertise
+              });
+            } else {
+              skillsAndExpertiseToPopulate.push({
+                skillName: skillName,
+                expertiseValue: displayedExpertise
+              });
+            }
+          }
+        }
+        break;
+      }
+    }
+
+    if (!professionFound) {
+      skillsAndExpertiseToPopulate.push({
+        skillName: "Invalid Skills, please fix: Profession not found",
+        expertiseValue: ""
+      });
+      Logger.log(`[handleProfessionSkillPopulation] Profession '${selectedProfession}' not found in Profession!A2:A28.`);
+    }
+
+    // --- 3. Clear and Populate Skills (P28:P43), Expertise (Y28:Y43) AND Attributes (V28:V43) on the PC Sheet ---
+    sheet.getRange("P28:P43").clearContent();
+    sheet.getRange("Y28:Y43").clearContent();
+    sheet.getRange("V28:V43").clearContent(); // Clear attributes in V column
+
+    const maxRows = 16;
+    for (let i = 0; i < Math.min(skillsAndExpertiseToPopulate.length, maxRows); i++) {
+      const item = skillsAndExpertiseToPopulate[i];
+      const skillNameForDisplay = item.skillName;
+
+      // Modify skillNameForLookup to strip anything in parentheses
+      let skillNameForLookup = String(skillNameForDisplay).trim().toLowerCase();
+      const parenIndex = skillNameForLookup.indexOf('(');
+      if (parenIndex !== -1) {
+        skillNameForLookup = skillNameForLookup.substring(0, parenIndex).trim();
+      }
+
+      // Look up the attribute for the current skill
+      const attributeToPopulate = skillAttributeMap[skillNameForLookup] || ""; // Default to empty string if not found
+
+      sheet.getRange(`P${28 + i}`).setValue(skillNameForDisplay);
+      sheet.getRange(`Y${28 + i}`).setValue(item.expertiseValue);
+      sheet.getRange(`V${28 + i}`).setValue(attributeToPopulate); // Populate attribute here in V column
+
+      // NEW LOGGING: Verify lookup and population during the loop
+      Logger.log(`[handleProfessionSkillPopulation DEBUG] Populating Skill: '${skillNameForDisplay}' (Lookup: '${skillNameForLookup}')`);
+      Logger.log(`[handleProfessionSkillPopulation DEBUG] Retrieved Attribute: '${skillAttributeMap[skillNameForLookup]}'`);
+      Logger.log(`[handleProfessionSkillPopulation DEBUG] Final Attribute to Populate: '${attributeToPopulate}' at V${28 + i}`);
+      Logger.log(`[handleProfessionSkillPopulation] Populating P${28+i}: '${skillNameForDisplay}', Y${28+i}: '${item.expertiseValue}', V${28+i}: '${attributeToPopulate}'`);
+    }
+
+    // --- 4. Populate Special Skills (Language, Regional Knowledge) into AE30:AO35 and Expertise into AP30:AT31 ---
+    sheet.getRange("AE30:AO35").clearContent(); // Clear existing content in the special skills area
+    sheet.getRange("AP30:AT31").clearContent(); // Clear existing content in the special skills expertise area
+
+    const maxSpecialSkillRows = 6; // AE30:AE35 covers 6 rows
+    const expertiseColumnOffset = 1; // From AE to AF
+
+    for (let i = 0; i < Math.min(specialSkillsToPopulate.length, maxSpecialSkillRows); i++) {
+      const item = specialSkillsToPopulate[i];
+      // Populate skill name in AE column
+      sheet.getRange(`AE${30 + i}`).setValue(item.skillName);
+      Logger.log(`[handleProfessionSkillPopulation] Populating AE${30+i}: '${item.skillName}' (Special Skill Name)`);
+
+      // Populate expertise in AP column, but only for the first 2 rows (AP30, AP31)
+      // and ensure it doesn't go beyond the bounds of AP30:AT31
+      if (i < 2) { // Only for rows 0 and 1, mapping to AP30 and AP31
+        sheet.getRange(`AP${30 + i}`).setValue(item.expertiseValue);
+        Logger.log(`[handleProfessionSkillPopulation] Populating AP${30+i}: '${item.expertiseValue}' (Special Skill Expertise)`);
+      }
+    }
+
+    // Add SpreadsheetApp.flush() here to ensure all changes are written immediately
+    SpreadsheetApp.flush();
+    Logger.log(`[handleProfessionSkillPopulation] Skill population complete.`);
+    return true;
+  }
+  return false;
+}

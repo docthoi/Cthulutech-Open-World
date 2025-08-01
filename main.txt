@@ -1,0 +1,322 @@
+/**
+ * @OnlyCurrentDoc
+ *
+ * This Google Apps Script provides a complete dungeon generation and player movement system,
+ * integrated with various other functionalities for your Google Sheet game.
+ *
+ * It includes:
+ * - Dungeon generation using cellular automata.
+ * - Connection of isolated rooms.
+ * - Custom floor, wall, spawn, and exit colors.
+ * - Player character (🕴️) placement at spawn.
+ * - Player movement logic, interacting with your movement control cells.
+ * - Checkbox trigger for dungeon generation (BD14).
+ * - Consolidated onEdit function to handle multiple game features.
+ *
+ * To use this script:
+ * 1. Open your Google Sheet.
+ * 2. Go to Extensions > Apps Script.
+ * 3. Delete ALL existing code in your Code.gs file (or the script file you're using).
+ * 4. Paste this entire code into the Code.gs file.
+ * 5. Save the script (Ctrl+S or File > Save project).
+ * 6. In your Google Sheet, insert a checkbox in cell BD14 (Insert > Checkbox).
+ * 7. Ensure your movement control cells (BG9:BI11) are set up with checkboxes or similar triggers.
+ *
+ * How it works:
+ * - The `onEdit` function is the main entry point, triggered by any sheet edit.
+ * - It sequentially checks various conditions and calls the appropriate handler functions.
+ * - Each handler function returns `true` if it successfully processes the edit, causing `onEdit` to return.
+ * - If a handler returns `false`, `onEdit` continues to check the next handler.
+ *
+ * Note: You might need to adjust the column widths and row heights in
+ * your Google Sheet manually to make the dungeon cells appear more square.
+ * Also, ensure any external functions like `handleEncounterEdit`, `handleMapGeneratorEdit`,
+ * `generateMaze`, `RaceHandler`, `handleMapCheckbox`, `handleLootRoll`,
+ * `handleSingleColumnLootRoll`, `handleTagerSelection`, `handleMechBonusEdit`,
+ * and `handleTimeTracker` are defined elsewhere in your Apps Script project
+ * if they are not included in this single file.
+ */
+
+// --- Global Constants ---
+// Define global constants for player, spawn, exit, and colors for easier management.
+const PLAYER_EMOJI = "🕴️";
+const FLOOR_COLOR = "#666666"; // Dark Gray 3
+const WALL_COLOR = "#000000"; // Black
+const SPAWN_COLOR = "#B7E1CD"; // Light Green
+const EXIT_COLOR = "#FFCCCC"; // Light Red
+const WHITE_COLOR = "#FFFFFF"; // White (add this line)
+
+// Define an array of all colors that represent walkable cells
+const TRAVERSABLE_COLORS = [
+  FLOOR_COLOR,
+  SPAWN_COLOR,
+  EXIT_COLOR,
+  WHITE_COLOR
+];
+
+// Define the range where the dungeon will be drawn.
+const DUNGEON_RANGE_A1 = "AX16:BQ35";
+
+// --- Main onEdit Trigger Function ---
+/**
+ * The onEdit function is triggered automatically when a user
+ * modifies any cell in the spreadsheet. It acts as a dispatcher
+ * for various custom functionalities based on the edited cell.
+ *
+ * @param {GoogleAppsScript.Events.Sheets.Edit} e The edit event object.
+ */
+function onEdit(e) {
+
+  // ALWAYS declare event properties at the very beginning.
+  // These variables will be accessible to all subsequent checks and handler functions.
+  const sheet = e.source.getActiveSheet();
+  const range = e.range;
+  const a1Notation = range.getA1Notation();
+
+  // --- BEGIN: Existing/Helper Function Calls (Consolidated) ---
+  handleDungeonAndMovementEdit(e);
+
+  // === New: Handle Encounter Table and Creature Turn Order Edits ===
+  // This should be placed before other handlers if it might overlap with their ranges.
+  if (typeof handleEncounterEdit === 'function' && handleEncounterEdit(e)) {
+    return;
+  }
+
+  // The handleDungeonClick function will then call generateDungeon internally if BD14 was clicked.
+  if (typeof handleDungeonClick === 'function' && handleDungeonClick(e)) {
+    return; // If the dungeon click was handled, exit onEdit
+  }
+  
+  // Then try to handle player movement clicks
+  if (handlePlayerMovement(e)) {
+    return; // If handled, stop further processing
+  }
+
+  // Then try to handle event lookup and dropdown changes
+  if (handleEventLookup(e)) {
+    return; // If handled, stop further processing
+  }
+
+  // If it's not the dungeon generation click, check if it's a dungeon room checkbox click
+  if (handleRoomCheckboxClick(e)) {
+    // If handleRoomCheckboxClick returns true, it means a dungeon checkbox was clicked and processed.
+    // No further onEdit processing is needed for this event.
+    return;
+  }
+
+  // Handle player movement controls (BG9:BI11)
+  if (typeof handleMovementControl === 'function' && handleMovementControl(e)) {
+    return; // If a movement control was handled, exit onEdit
+  }
+
+  // 1. Handle Battle Map Generation (BE14 checkbox trigger)
+  if (typeof handleMapGeneratorEdit === 'function' && handleMapGeneratorEdit(e)) {
+    return;
+  }
+
+  // 2. Handle Manual Battle Map Cell Edits (AX16:BQ35 range)
+  if (typeof handleMapCellEdit === 'function' && handleMapCellEdit(e)) {
+    return;
+  }
+
+  // === Reference to the new skill handler function ===
+  if (typeof handleProfessionSkillPopulation === 'function' && handleProfessionSkillPopulation(e)) {
+    return;
+  }
+
+  // --- Handle Maze Generation from B2 Checkbox ---
+  if ((sheet.getName() === "Map" || sheet.getName() === "Map SFW") && a1Notation === "B2" && e.value === "TRUE") {
+    try {
+      if (typeof generateMaze === 'function') {
+        generateMaze();
+        Logger.log("Maze generation triggered by B2 checkbox on " + sheet.getName());
+      } else {
+        Logger.log("generateMaze function not found.");
+      }
+    } catch (err) {
+      Logger.log("Error generating maze: " + err.message);
+    } finally {
+      range.setValue(false); // Uncheck the checkbox after processing
+    }
+    return;
+  }
+
+  // --- Handle RaceHandler ---
+  if (sheet.getName().startsWith("PC") && range.getRow() === 3 && range.getColumn() >= 5 && range.getColumn() <= 10) {
+    if (typeof RaceHandler === 'function') {
+      RaceHandler();
+    } else {
+      Logger.log("RaceHandler function not found.");
+    }
+    return;
+  }
+
+  // Call your existing handleMapCheckbox if it still has a purpose
+  if (typeof handleMapCheckbox === 'function') {
+    handleMapCheckbox(e);
+  } else {
+    Logger.log("handleMapCheckbox function not found.");
+  }
+
+  // === Refactored: Handle R25 checkbox for dice roll with skill check logic ===
+  // This block assumes R25 is a general dice roller.
+  if (sheet.getName().startsWith("PC") && a1Notation === "R25" && e.value === "TRUE") {
+    try {
+      const ab24Value = sheet.getRange("AB24").getValue();
+      let numDice = 1;
+
+      if (typeof ab24Value === 'number' && !isNaN(ab24Value) && ab24Value > 0) {
+        numDice = Math.floor(ab24Value);
+      }
+
+      const rolls = [];
+      for (let i = 0; i < numDice; i++) {
+        rolls.push(Math.floor(Math.random() * 10) + 1);
+      }
+
+      const rollTotal = rolls.reduce((sum, current) => sum + current, 0);
+      sheet.getRange("P26").setValue(rollTotal);
+      const difficulty = parseInt(sheet.getRange("P26").getValue(), 10);
+      let result;
+      const numOnes = rolls.filter(r => r === 1).length;
+      if (rolls.length > 0 && numOnes >= rolls.length / 2) {
+        result = "Critical Failure!";
+      } else {
+        result = rollTotal >= difficulty ? "Success" : "Failure";
+      }
+
+      sheet.getRange("AA25").setValue(result); // Display result in AA25
+      sheet.getRange("AB25").setValue("");
+      // Clear AB25 (or set to appropriate value if needed)
+      sheet.getRange("P27").setValue(rolls.join(", "));
+      // Clear the other cells in the P27:T27 range if they were previously used for other rolls
+      sheet.getRange("Q27").setValue("");
+      sheet.getRange("R27").setValue("");
+      sheet.getRange("S27").setValue("");
+      sheet.getRange("T27").setValue("");
+      Logger.log(`R25 Triggered: AB24=${ab24Value}, Num Dice=${numDice}, Rolls=${rolls.join(", ")}, Total=${rollTotal}, Difficulty=${difficulty}, Result=${result}`);
+      range.setValue(false);
+      return;
+    } catch (err) {
+      sheet.getRange("P27").setValue(`Error: ${err.message}`);
+      sheet.getRange("AA25").setValue("");
+      sheet.getRange("AB25").setValue("");
+      sheet.getRange("P26").setValue("");
+      range.setValue(false);
+    }
+  }
+function runFieldVision() {
+  applyFieldVision(); // This is the one-line call to the function in fieldVision.gs
+}
+// === New: Handle Z25 checkbox for dice roll using a dedicated function ===
+  if (typeof handleZ25DiceRoll === 'function' && handleZ25DiceRoll(e)) {
+    return; // If handleZ25DiceRoll processed the edit, stop further execution
+  }
+
+  // === Consolidated Loot Roll Triggers ===
+  if ((sheet.getName() === "Map" || sheet.getName() === "Map SFW") && e.value === "TRUE") {
+    if (typeof handleLootRoll === 'function' && typeof handleSingleColumnLootRoll === 'function') {
+      switch (a1Notation) {
+        case "AA2":
+          handleLootRoll(e);
+          range.setValue(false);
+          return;
+        case "Q1":
+          handleSingleColumnLootRoll(e, "Q3:Q8");
+          range.setValue(false);
+          return;
+        case "S1":
+          handleSingleColumnLootRoll(e, "S3:S8");
+          range.setValue(false);
+          return;
+        case "U1":
+          handleSingleColumnLootRoll(e, "U3:U8");
+          range.setValue(false);
+          return;
+        case "W1":
+          handleSingleColumnLootRoll(e, "W3:W8");
+          range.setValue(false);
+          return;
+      }
+    } else {
+      Logger.log("Loot roll handler functions not found.");
+    }
+  }
+
+  // === Fear Effect Trigger ===
+  if (sheet.getName().startsWith("PC") && range.getA1Notation() === "AF6" && e.value === "TRUE") {
+    const roll1 = Math.floor(Math.random() * 10) + 1;
+    const roll2 = Math.floor(Math.random() * 10) + 1;
+    const result = roll1 + roll2;
+
+    const validationSheet = e.source.getSheetByName("Validation");
+    const data = validationSheet.getRange("E52:G63").getValues();
+
+    let effect = "",
+      summary = "";
+    for (let i = 0; i < data.length; i++) {
+      const rollText = data[i][0].toString().trim();
+      let match = false;
+
+      if (rollText.includes("–")) {
+        const [start, end] = rollText.split("–").map(n => parseInt(n, 10));
+        if (result >= start && result <= end) match = true;
+      } else {
+        if (parseInt(rollText, 10) === result) match = true;
+      }
+
+      if (match) {
+        effect = data[i][1];
+        summary = data[i][2];
+        break;
+      }
+    }
+
+    sheet.getRange("AG6").setValue(effect);
+    sheet.getRange("AM6").setValue(summary);
+    sheet.getRange("AF6").setValue(false);
+    // Uncheck the checkbox after triggering
+    return;
+  }
+
+  // === Handle Tager Selection ===
+  if (sheet.getName().startsWith("PC") && a1Notation === "E34") {
+    if (typeof handleTagerSelection === 'function') {
+      handleTagerSelection(e);
+    } else {
+      Logger.log("handleTagerSelection function not found.");
+    }
+    return;
+  }
+
+
+  // Handle Mech Bonus
+  if (typeof handleMechBonusEdit === 'function' && handleMechBonusEdit(e)) {
+    return;
+  }
+  // --- END: Existing/Helper Function Calls ---
+
+  // === New: Handle Time Tracker Logic (N11 checkbox trigger) ===
+  if (a1Notation === "N11" && e.value === "TRUE") {
+    if (typeof handleTimeTracker === 'function') {
+      handleTimeTracker(e);
+    } else {
+      Logger.log("handleTimeTracker function not found in time.gs.");
+    }
+    range.setValue(false);
+    // Uncheck N11 immediately
+    return;
+  }
+// === CORE SKILL CHECK LOGIC: U28:U49 Checkbox Trigger with AB24 addition ===
+if (typeof handleSkillCheck === 'function' && handleSkillCheck(e)) {
+  return;
+}
+
+function handleDungeonAndMovementEdit(e) {
+  // Attempt to handle the dungeon generation checkbox first.
+  // If it's handled, no further onEdit logic is needed for this event.
+  if (typeof handleDungeonCheckbox === 'function' && handleDungeonCheckbox(e)) {
+    return;
+  }
+}
+}

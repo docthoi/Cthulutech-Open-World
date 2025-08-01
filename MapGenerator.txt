@@ -1,0 +1,484 @@
+/**
+ * @fileoverview MapGenerator.gs
+ * This script handles the generation of a battle map with random color fills
+ * and spawn points based on a checkbox trigger.
+ * It provides a function to be called from another script's onEdit trigger,
+ * and includes logic to mirror the generated map across all sheets containing "PC" in their name.
+ */
+
+/**
+ * Gets or creates a hidden sheet to store the battle map state.
+ * This sheet is used to synchronize the map across multiple "PC" sheets.
+ * @returns {GoogleAppsScript.Spreadsheet.Sheet} The hidden "BattleMapState" sheet.
+ */
+function getOrCreateHiddenMapStateSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName("BattleMapState");
+  if (!sheet) {
+    sheet = ss.insertSheet("BattleMapState");
+    sheet.hideSheet();
+    // Keep this sheet hidden
+    Logger.log("Created hidden sheet: BattleMapState");
+  }
+  return sheet;
+}
+
+/**
+ * Applies a given map data (cell colors and spawn locations) to a specified sheet.
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} targetSheet The sheet to apply the map to.
+ * @param {string[][]} cellColors A 2D array of color strings for the map cells.
+ * @param {Object[]} spawnLocations An array of objects [{row, col}] for spawn points.
+ */
+function applyMapDataToSheet(targetSheet, cellColors, spawnLocations) {
+  const mapRange = targetSheet.getRange("AX16:BQ35");
+  const spawnColor = "#EA9999"; // Light Red 3, consistent with generateAndSaveBattleMap
+
+  // Clear existing formats on the target range
+  mapRange.clearFormat();
+  mapRange.clearDataValidations(); // Clear existing checkboxes on the map range
+  mapRange.clearContent(); // <--- ADDED: Clear cell content (TRUE/FALSE)
+  
+  // Apply the cell colors
+  mapRange.setBackgrounds(cellColors);
+
+  // Apply spawn point colors
+  // Need to adjust row/col indices from 0-based relative to mapRange to 1-based sheet indices
+  spawnLocations.forEach(loc => {
+    const actualRow = mapRange.getRow() + loc.row;
+    const actualCol = mapRange.getColumn() + loc.col;
+    targetSheet.getRange(actualRow, actualCol).setBackground(spawnColor);
+  });
+  Logger.log(`Applied map to sheet: ${targetSheet.getName()}`);
+}
+
+/**
+ * Generates a new random battle map, saves its state, and applies it to the triggering sheet.
+ * This function is intended to be called by handleMapGeneratorEdit.
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet The sheet on which the generation was triggered.
+ * @returns {{cellColors: string[][], spawnLocations: Object[]}} The generated map data.
+ */
+function generateAndSaveBattleMap(sheet) {
+  const mapRange = sheet.getRange("AX16:BQ35");
+  const numRows = mapRange.getNumRows(); // 20 rows
+  const numCols = mapRange.getNumColumns(); // 20 columns
+
+  // Define all primary colors for the map.
+  const colors = [
+    "#000000",        // Black (Index 0)
+    "#434343",        // Dark Grey 4 (Index 1)
+    "#666666",        // Dark Grey 2 (Index 2)
+    "#9FC5E8",        // Light Cornflower Blue 3 (Index 3 - for dendritic shapes)
+    "#FFFFFF",        // White (Index 4 - Dominant, and for highway markers)
+    "#B7E1CD",         // Light Green 1 (Index 5 - for Tetrominoes)
+    "#6AA84F",        // Dark Green 1 (Index 6 - for Tetrominoes)
+    "#D9D2E9"          // Light Purple 2 (Index 7 - for highway)
+  ];
+  const lightCornflowerBlue = colors[3];
+  const whiteColor = colors[4];
+  const lightGreen1 = colors[5];
+  const darkGreen1 = colors[6];
+  const lightPurple2Color = colors[7];
+  // Create a 2D array to store the colors for the map cells.
+  const cellColors = [];
+  for (let r = 0; r < numRows; r++) {
+    cellColors[r] = [];
+    for (let c = 0; c < numCols; c++) {
+      // Randomly select a base color for each cell.
+      // White will be highly dominant.
+      // Light Cornflower Blue, Green Tetrominoes, and Light Purple 2 highway are added as shapes later.
+      const randomRoll = Math.floor(Math.random() * 20) + 1; // Roll from 1 to 20
+      let colorIndex;
+      if (randomRoll <= 17) { // 1-17: 17 outcomes for White (85% probability)
+        colorIndex = 4; // White
+      } else if (randomRoll <= 18) { // 18: 1 outcome for Black (5%)
+        colorIndex = 0; // Black
+      } else if (randomRoll <= 19) { // 19: 1 outcome for Dark Grey 4 (5%)
+        colorIndex = 1; // Dark Grey 4
+      } else {                // 20: 1 outcome for Dark Grey 2 (5%)
+        colorIndex = 2; // Dark Grey 2
+      }
+      cellColors[r][c] = colors[colorIndex];
+    }
+  }
+
+  // --- Highway Contour Generation for Light Purple 2 with White Lane Dividers ---
+  const highwayColor = lightPurple2Color;
+  const highwayWidth = 5; // The contour will be exactly 5 cells wide
+  const highwayWanderFactor = 0.3; // Probability of wandering off the direct path
+  const whiteMarkerSpacing = 3; // Place a 1x1 white marker block every N *single-cell steps* of travel
+
+  let currentRow, currentCol;
+  let isVerticalHighway = Math.random() < 0.5; // True for top-bottom, false for left-right
+
+  if (isVerticalHighway) { // Vertical highway (top to bottom)
+      currentRow = 0; // Start at the top edge
+      // Random starting column, ensuring highway fits within bounds (0 to numCols - highwayWidth)
+      currentCol = Math.floor(Math.random() * (numCols - highwayWidth + 1));
+  } else { // Horizontal highway (left to right)
+      currentCol = 0; // Start at the left edge
+      // Random starting row, ensuring highway fits within bounds (0 to numRows - highwayWidth)
+      currentRow = Math.floor(Math.random() * (numRows - highwayWidth + 1));
+  }
+
+  let cellsTraveledCount = 0; // Tracks single cell steps for marker placement
+  const maxPathIterations = Math.max(numRows, numCols) * 2; // Prevent infinite loops
+
+  const highwayCells = new Set(); // Store all highway cells coordinates (purple and white)
+
+  while (cellsTraveledCount < maxPathIterations) {
+      // Determine cells for the current 1-unit segment of the highway (full width)
+      const currentSegmentCells = [];
+      if (isVerticalHighway) {
+          for (let dc = 0; dc < highwayWidth; dc++) {
+              currentSegmentCells.push({r: currentRow, c: currentCol + dc});
+          }
+      } else { // Horizontal highway
+          for (let dr = 0; dr < highwayWidth; dr++) {
+              currentSegmentCells.push({r: currentRow + dr, c: currentCol});
+          }
+      }
+
+      // Check if current segment is in bounds before coloring
+      let segmentInBounds = true;
+      for (const cell of currentSegmentCells) {
+        if (cell.r < 0 || cell.r >= numRows || cell.c < 0 || cell.c >= numCols) {
+          segmentInBounds = false;
+          break;
+        }
+      }
+      if (!segmentInBounds) break; // If current segment is out of bounds, stop path generation
+
+      cellsTraveledCount++; // Increment traveled count for the *current* 1-unit step
+
+      // Color the main highway segment Light Purple 2
+      for (const cell of currentSegmentCells) {
+        cellColors[cell.r][cell.c] = highwayColor;
+        highwayCells.add(`${cell.r},${cell.c}`);
+      }
+
+      // Place 1x1 white marker (lane divider) if interval is met
+      if (cellsTraveledCount % whiteMarkerSpacing === 0) {
+          const markerOffset = Math.floor(highwayWidth / 2); // This will be 2 for highwayWidth = 5 (0-indexed middle)
+          
+          let markerR = currentRow;
+          let markerC = currentCol;
+
+          // Place the 1x1 marker in the exact middle cell of the current segment
+          if (isVerticalHighway) {
+            markerC = currentCol + markerOffset;
+          } else { // Horizontal highway
+            markerR = currentRow + markerOffset;
+          }
+          
+          // Ensure marker cell is within bounds (it should be if the segment is in bounds)
+          if (markerR >= 0 && markerR < numRows && markerC >= 0 && markerC < numCols) {
+              cellColors[markerR][markerC] = whiteColor;
+              highwayCells.add(`${markerR},${markerC}`);
+          }
+      }
+      
+      // Check if next position would be out of bounds for the *start* of the highway
+      let nextR = currentRow;
+      let nextC = currentCol;
+      
+      if (isVerticalHighway) {
+          nextR += 1; // Always advance by 1
+          if (Math.random() < highwayWanderFactor) {
+              nextC += (Math.random() < 0.5 ? 1 : -1);
+          }
+          nextC = Math.max(0, Math.min(numCols - highwayWidth, nextC)); // Clamp to bounds
+      } else {
+          nextC += 1; // Always advance by 1
+          if (Math.random() < highwayWanderFactor) {
+              nextR += (Math.random() < 0.5 ? 1 : -1);
+          }
+          nextR = Math.max(0, Math.min(numRows - highwayWidth, nextR)); // Clamp to bounds
+      }
+
+      // Check if moving to next position would go out of bounds for the *entire width* of the highway
+      if ((isVerticalHighway && nextR >= numRows) || (!isVerticalHighway && nextC >= numCols)) {
+          break; // Stop if the *start* of the next highway segment would be out of bounds
+      }
+
+      currentRow = nextR;
+      currentCol = nextC;
+  }
+
+  // --- Ensure no cells surround the Light Purple 2/White highway within 1 cell ---
+  const surroundingOffsets = [
+    {dr: -1, dc: -1}, {dr: -1, dc: 0}, {dr: -1, dc: 1},
+    {dr: 0, dc: -1},                    {dr: 0, dc: 1},
+    {dr: 1, dc: -1},  {dr: 1, dc: 0},  {dr: 1, dc: 1}
+  ];
+  // Iterate over all cells in the grid to check for highway surroundings
+  const currentHighwayCells = [...highwayCells]; // Use a copy to iterate
+  for (const cellCoordString of currentHighwayCells) {
+      const [r, c] = cellCoordString.split(',').map(Number); // Convert string back to numbers
+
+      for (const offset of surroundingOffsets) {
+          const neighborR = r + offset.dr;
+          const neighborC = c + offset.dc;
+
+          // Check if neighbor is within bounds and not itself a highway cell
+          if (neighborR >= 0 && neighborR < numRows &&
+              neighborC >= 0 && neighborC < numCols &&
+              !highwayCells.has(`${neighborR},${neighborC}`)) {
+              // Change non-highway neighbors to white
+              cellColors[neighborR][neighborC] = whiteColor;
+          }
+        }
+    }
+
+
+  // --- Dendritic Shape Generation for Light Cornflower Blue 3 ---
+  const dendriticColor = colors[3]; // Light Cornflower Blue 3
+  const dendriticSeedProbability = 0.05; // Chance for a new dendritic shape to start
+  const maxDendriteLength = 5; // Max segments for a single branch
+  const maxBranchesPerSeed = 2; // Max branches from an initial seed point (to limit density)
+
+  // Helper for 8-directional movement
+  const directions = [
+    { dr: -1, dc: 0 }, { dr: -1, dc: 1 }, { dr: 0, dc: 1 }, { dr: 1, dc: 1 },
+    { dr: 1, dc: 0 }, { dr: 1, dc: -1 }, { dr: 0, dc: -1 }, { dr: -1, dc: -1 }
+  ];
+  /**
+   * Recursively generates a dendritic branch.
+   * @param {number} r Current row.
+   * @param {number} c Current column.
+   * @param {string[][]} colorsArray The 2D array of map colors.
+   * @param {string} color The color to paint the cells.
+   * @param {number} remainingLength How many more segments to grow.
+   * @param {number} currentDirectionIndex The current direction for this segment.
+   * @param {number} totalRows Total number of rows in the map.
+   * @param {number} totalCols Total number of columns in the map.
+   */
+  function generateBranch(r, c, colorsArray, color, remainingLength, currentDirectionIndex, totalRows, totalCols) {
+    // Base cases: Stop if length is 0 or out of bounds.
+    if (remainingLength <= 0) return;
+    if (r < 0 || r >= totalRows || c < 0 || c >= totalCols) return;
+    // Do not overwrite highway cells.
+    if (highwayCells.has(`${r},${c}`)) { // Check against the highwayCellSet
+      return;
+    }
+
+    // Color the current cell.
+    colorsArray[r][c] = color;
+    // Determine next direction: mostly continue, small chance to turn.
+    let nextDir = currentDirectionIndex;
+    if (Math.random() < 0.3) { // 30% chance to deviate
+      nextDir = (nextDir + (Math.random() < 0.5 ? 1 : -1) + 8) % 8; // Turn 45 degrees left/right
+    }
+
+    // Calculate next coordinates.
+    const nextR = r + directions[nextDir].dr;
+    const nextC = c + directions[nextDir].dc;
+
+    // Recursively call for the next segment.
+    generateBranch(nextR, nextC, colorsArray, color, remainingLength - 1, nextDir, totalRows, totalCols);
+  }
+
+  // Iterate through the grid to find seed points for dendritic shapes
+  for (let r = 0; r < numRows; r++) {
+    for (let c = 0; c < numCols; c++) {
+      if (Math.random() < dendriticSeedProbability) {
+        const numBranches = Math.floor(Math.random() * maxBranchesPerSeed) + 1; // 1 to maxBranchesPerSeed
+        for (let i = 0; i < numBranches; i++) {
+          const initialDirection = Math.floor(Math.random() * 8); // Random initial direction
+          const branchLength = Math.floor(Math.random() * maxDendriteLength) + 1; // Length 1 to maxDendriteLength
+          // Pass numRows and numCols to the recursive function
+          generateBranch(r, c, cellColors, dendriticColor, branchLength, initialDirection, numRows, numCols);
+        }
+      }
+    }
+  }
+
+  // --- Tetromino Shape Generation for Light Green 1 / Dark Green 1 ---
+  const tetrominoSpawnProbability = 0.02; // Reduced slightly for sparsity
+  const tetrominoGreenColors = [lightGreen1, darkGreen1];
+  // Standard Tetromino shapes (relative coordinates, top-left anchor)
+  const tetrominoShapes = [
+    // I-block (1x4)
+    [[0,0], [0,1], [0,2], [0,3]],
+    // O-block (2x2)
+    [[0,0], [0,1], [1,0], [1,1]],
+    // T-block (3x2)
+    [[0,1], [1,0], [1,1], [1,2]],
+    // L-block (3x2)
+    [[0,0], [0,1], [0,2], [1,0]],
+    // J-block (3x2)
+    [[0,0], [0,1], [0,2], [1,2]],
+    // S-block (3x2)
+    [[0,1], [0,2], [1,0], [1,1]],
+    // Z-block (3x0) // Adjusted comment, shapes are 3 wide, 2 high.
+    [[0,0], [0,1], [1,1], [1,2]]
+  ];
+  /**
+   * Rotates a shape 90 degrees clockwise and normalizes its top-left coordinates to (0,0).
+   * @param {number[][]} shape The shape defined by relative coordinates.
+   * @returns {number[][]} The rotated and normalized shape.
+   */
+  function rotateShape(shape) {
+    let rotatedShape = shape.map(point => [-point[1], point[0]]); // Rotate 90 deg clockwise around origin
+    // Normalize to top-left (min_x = 0, min_y = 0)
+    let minX = Infinity;
+    let minY = Infinity;
+    rotatedShape.forEach(point => {
+      minX = Math.min(minX, point[0]);
+      minY = Math.min(minY, point[1]);
+    });
+    return rotatedShape.map(point => [point[0] - minX, point[1] - minY]);
+  }
+
+  for (let r = 0; r < numRows; r++) {
+    for (let c = 0; c < numCols; c++) {
+      if (Math.random() < tetrominoSpawnProbability) {
+        let currentShape = tetrominoShapes[Math.floor(Math.random() * tetrominoShapes.length)];
+        const numRotations = Math.floor(Math.random() * 4);
+        for (let i = 0; i < numRotations; i++) {
+          currentShape = rotateShape(currentShape);
+        }
+
+        const tetrominoColor = tetrominoGreenColors[Math.floor(Math.random() * tetrominoGreenColors.length)];
+        // Check if placing tetromino would overlap with highway or dendritic shapes;
+        // if so, skip
+        let canPlace = true;
+        for (const point of currentShape) {
+          const targetR = r + point[0];
+          const targetC = c + point[1];
+          if (targetR < 0 || targetR >= numRows || targetC < 0 || targetC >= numCols || // Out of bounds
+              highwayCells.has(`${targetR},${targetC}`) || // Do not overlap with highway
+              cellColors[targetR][targetC] === lightCornflowerBlue) { // Do not overlap with blue dendritic shapes
+            canPlace = false;
+            break;
+          }
+        }
+
+        if (canPlace) {
+          for (const point of currentShape) {
+            const targetR = r + point[0];
+            const targetC = c + point[1];
+            if (targetR >= 0 && targetR < numRows && targetC >= 0 && targetC < numCols) {
+              cellColors[targetR][targetC] = tetrominoColor;
+            }
+          }
+        }
+      }
+    }
+  }
+
+
+  // --- Place two spawn points on opposite edges ---
+  const spawnColor = "#EA9999"; // Light Red 3
+  const spawnLocations = [];
+
+  // Define the four distinct edges
+  const topEdgeCells = [];
+  const bottomEdgeCells = [];
+  const leftEdgeCells = [];
+  const rightEdgeCells = [];
+  for (let c = 0; c < numCols; c++) {
+    topEdgeCells.push({ row: 0, col: c });
+    bottomEdgeCells.push({ row: numRows - 1, col: c });
+  }
+  for (let r = 0; r < numRows; r++) {
+    leftEdgeCells.push({ row: r, col: 0 });
+    rightEdgeCells.push({ row: r, col: numCols - 1 });
+  }
+
+  // Group opposite edge pairs
+  const oppositeEdgePairs = [
+    [topEdgeCells, bottomEdgeCells],
+    [leftEdgeCells, rightEdgeCells]
+  ];
+  // Randomly choose one pair of opposite edges
+  const chosenPairIndex = Math.floor(Math.random() * oppositeEdgePairs.length);
+  const chosenPair = oppositeEdgePairs[chosenPairIndex];
+  const firstEdge = chosenPair[0];
+  const secondEdge = chosenPair[1];
+
+  // Pick one random point from the first chosen edge
+  const firstSpawn = firstEdge[Math.floor(Math.random() * firstEdge.length)];
+  spawnLocations.push(firstSpawn);
+
+  // Pick one random point from the second chosen (opposite) edge
+  const secondSpawn = secondEdge[Math.floor(Math.random() * secondEdge.length)];
+  spawnLocations.push(secondSpawn);
+  // --- Ensure spawn point neighbors are not blue ---
+  spawnLocations.forEach(loc => {
+    const neighborOffsets = [
+      {dr: -1, dc: -1}, {dr: -1, dc: 0}, {dr: -1, dc: 1},
+      {dr: 0, dc: -1},                    {dr: 0, dc: 1},
+      {dr: 1, dc: -1},  {dr: 1, dc: 0},  {dr: 1, dc: 1}
+    ];
+
+    // Ensure spawn point neighbors are not blue by changing them to white.
+    for (const offset of neighborOffsets) {
+      const neighborR = loc.row + offset.dr;
+      const neighborC = loc.col + offset.dc;
+
+      if (neighborR >= 0 && neighborR < numRows &&
+          neighborC >= 0 && neighborC < numCols) {
+        if (cellColors[neighborR][neighborC] === lightCornflowerBlue) {
+          cellColors[neighborR][neighborC] = whiteColor; // Change blue neighbors to white
+        }
+      }
+    }
+  });
+  // Save the generated map data to the hidden state sheet
+  const mapStateSheet = getOrCreateHiddenMapStateSheet();
+  mapStateSheet.getRange("A1").setValue(JSON.stringify(cellColors));
+  mapStateSheet.getRange("B1").setValue(JSON.stringify(spawnLocations));
+  Logger.log("Generated and saved new map state to BattleMapState sheet.");
+
+  return { cellColors: cellColors, spawnLocations: spawnLocations }; // Return the generated data
+}
+
+// Removed: plotLine helper function is no longer needed
+
+/**
+ * Handles the edit event specifically for battle map generation.
+ * This function should be called by the main onEdit trigger in another script.
+ * It checks if the edited cell is BE14 on a sheet containing "PC" in its name and, if so,
+ * triggers the map generation and synchronization across all "PC" sheets.
+ *
+ * @param {GoogleAppsScript.Events.SheetsOnEdit} e The event object from the onEdit trigger.
+ * @returns {boolean} True if the edit was handled by this function, false otherwise.
+ */
+function handleMapGeneratorEdit(e) {
+  const sheet = e.source.getActiveSheet();
+  const range = e.range;
+  const a1Notation = range.getA1Notation();
+  // Check if the edited sheet name contains "PC" (case-insensitive for robustness)
+  // and the edited range is BE14, and the checkbox was checked.
+  if (sheet.getName().toUpperCase().includes("PC") && a1Notation === "BE14" && e.value === "TRUE") {
+    // 1. Generate a new map and save its state to the hidden sheet.
+    // The returned data is the exact map that was just saved.
+    const newMapData = generateAndSaveBattleMap(sheet);
+    // 2. Retrieve the active spreadsheet and all its sheets.
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const allSheets = ss.getSheets();
+    // 3. Iterate through all sheets and apply the new map data to all "PC" sheets.
+    for (const s of allSheets) {
+      if (s.getName().toUpperCase().includes("PC")) {
+        // Apply the same newly generated map data to this PC sheet.
+        applyMapDataToSheet(s, newMapData.cellColors, newMapData.spawnLocations);
+      }
+    }
+
+    // Uncheck the checkbox after the map has been generated and synchronized.
+    range.setValue(false);
+    Logger.log("Map generation and synchronization completed.");
+    return true; // Indicate that this edit was handled
+  }
+  return false; // Indicate that this edit was not handled by this function
+}
+
+/**
+ * Helper function to simulate a 2d20 roll.
+ * (Not directly used for color selection, but included for completeness based on description)
+ */
+function roll2d20() {
+  const roll1 = Math.floor(Math.random() * 20) + 1;
+  const roll2 = Math.floor(Math.random() * 20) + 1;
+  return roll1 + roll2;
+}

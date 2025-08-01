@@ -1,0 +1,176 @@
+/**
+ * Handles the dice roll logic for the Z25 checkbox on PC sheets.
+ * This function incorporates chain, duplicate, and high roll logic,
+ * and displays results with rich text highlighting.
+ *
+ * @param {GoogleAppsScript.Events.Sheets.Edit} e The edit event object.
+ * @returns {boolean} True if the Z25 edit was handled, false otherwise.
+ */
+function handleZ25DiceRoll(e) {
+  const sheet = e.source.getActiveSheet();
+  const range = e.range;
+  const a1Notation = range.getA1Notation();
+  // Check if the sheet name starts with "PC" and the edited cell is Z25 and it's checked
+  if (!sheet.getName().startsWith("PC") || a1Notation !== "Z25" || e.value !== "TRUE") {
+    return false;
+  }
+
+  try {
+    const ab23Value = sheet.getRange("AB23").getValue();
+    let numDice = 1;
+    // Default to 1 die
+    if (typeof ab23Value === 'number' && !isNaN(ab23Value) && ab23Value > 0) {
+      numDice = Math.floor(ab23Value);
+    }
+
+    const rolls = [];
+    for (let i = 0; i < numDice; i++) {
+      rolls.push(Math.floor(Math.random() * 10) + 1);
+    }
+
+    // --- START: Core Dice Logic (Chain, Duplicate, High) ---
+    let rollTotal;
+    let bestUsed = [];
+    let bestMode = "";
+
+    const sortedRolls = [...rolls].sort((a, b) => a - b);
+    const counts = {};
+    rolls.forEach(r => counts[r] = (counts[r] || 0) + 1);
+    // --- CHAIN LOGIC: Find longest consecutive sequence of 3 or more ---
+    let bestChain = [];
+    let chainScore = 0;
+
+    for (let i = 0; i < sortedRolls.length; i++) {
+      let currentChain = [sortedRolls[i]];
+      let currentSum = sortedRolls[i];
+      for (let j = i + 1; j < sortedRolls.length; j++) {
+        if (sortedRolls[j] === currentChain[currentChain.length - 1] + 1) {
+          currentChain.push(sortedRolls[j]);
+          currentSum += sortedRolls[j];
+        } else if (sortedRolls[j] === currentChain[currentChain.length - 1]) {
+          // If a duplicate is encountered, skip it for the chain sum/sequence but continue checking for next consecutive
+          continue;
+        } else {
+          break;
+        }
+      }
+
+      if (currentChain.length >= 3) {
+        if (currentSum > chainScore) {
+          bestChain = currentChain;
+          chainScore = currentSum;
+        }
+      }
+    }
+
+    // --- DUPLICATE LOGIC: Take the highest value with the most duplicates ---
+    let bestDupes = [];
+    let dupScore = 0;
+
+    let maxCount = 0;
+    let highestValueWithMaxCount = 0;
+    for (const [value, count] of Object.entries(counts)) {
+      const numValue = parseInt(value);
+      if (count > maxCount) {
+        maxCount = count;
+        highestValueWithMaxCount = numValue;
+      } else if (count === maxCount && numValue > highestValueWithMaxCount) {
+        highestValueWithMaxCount = numValue;
+      }
+    }
+
+    if (maxCount > 1) {
+      dupScore = highestValueWithMaxCount * maxCount;
+      bestDupes = Array(maxCount).fill(highestValueWithMaxCount);
+    }
+
+    // === HIGH LOGIC: Take the highest single die roll ===
+    const highVal = Math.max(...rolls);
+    const highScore = highVal;
+
+    // === Compare scores and choose the best mode (Modified to prioritize highest score) ===
+    if (dupScore >= chainScore && dupScore >= highScore) { // If duplicates score is highest or tied highest
+      bestUsed = bestDupes;
+      rollTotal = dupScore;
+      bestMode = "dup";
+    } else if (chainScore > dupScore && chainScore >= highScore) { // If chain score is highest
+      bestUsed = bestChain;
+      rollTotal = chainScore;
+      bestMode = "chain";
+    } else { // Otherwise, high score is highest or tied highest
+      bestUsed = [highVal];
+      rollTotal = highScore;
+      bestMode = "high";
+    }
+    // --- END: Core Dice Logic ---
+
+    let bonus = 0;
+    const z23Bonus = sheet.getRange("Z23").getValue();
+    if (typeof z23Bonus === 'number' && !isNaN(z23Bonus)) {
+      bonus = z23Bonus;
+    }
+    rollTotal += bonus; // Add bonus to the total
+
+    sheet.getRange("AB26").setValue(rollTotal);
+    // Output roll total to AB26
+
+    // Apply colored rich text to individual rolls in P27
+    const colorMap = {
+      high: "#228B22", // Green for High
+      chain: "#1E90FF", // Blue for Chain
+      dup: "#FF8C00", // Orange for Duplicates
+    };
+    const highlightColor = colorMap[bestMode] || "#000000"; // Default to black if mode not found
+
+    const cell = sheet.getRange("P27");
+    const displayText = rolls.join(", ");
+    let richText = SpreadsheetApp.newRichTextValue().setText(displayText).build();
+    let builder = richText.copy();
+
+    let index = 0;
+    let bestUsedCopy = [...bestUsed]; // Create a copy of bestUsed so we can remove elements as we match them for highlighting
+    for (let r of rolls) {
+      const str = `${r}`;
+      const len = str.length;
+      const start = index;
+      const end = index + len;
+
+      const matchIndex = bestUsedCopy.indexOf(r);
+      let style;
+      if (matchIndex !== -1) {
+        style = SpreadsheetApp.newTextStyle()
+          .setForegroundColor(highlightColor)
+          .setBold(true)
+          .build();
+        bestUsedCopy.splice(matchIndex, 1); // Remove matched roll from copy to handle duplicates correctly
+      } else {
+        style = SpreadsheetApp.newTextStyle()
+          .setForegroundColor("#000000")
+          .build();
+      }
+
+      builder.setTextStyle(start, end, style);
+      index += len + 2;
+      // Move index past the current number and the comma/space
+    }
+    cell.setRichTextValue(builder.build());
+
+    sheet.getRange("Q27").setValue("");
+    // Clear the other cells in the P27:T27 range
+    sheet.getRange("R27").setValue("");
+    sheet.getRange("S27").setValue("");
+    sheet.getRange("T27").setValue("");
+    Logger.log(`Z25 Triggered: AB23=${ab23Value}, Num Dice=${numDice}, Z23 Bonus=${z23Bonus}, All Rolls=${rolls.join(", ")}, Used mode: ${bestMode} -> ${bestUsed.join(", ")}, Total=${rollTotal}`);
+    range.setValue(false);
+    // Uncheck the checkbox after processing
+    return true;
+    // Indicate that the edit was handled
+  } catch (err) {
+    sheet.getRange("P27").setValue(`Error: ${err.message}`);
+    sheet.getRange("AB26").setValue("");
+    // Clear AB26 on error
+    range.setValue(false); // Uncheck the checkbox even on error
+    return true;
+    // Still return true as the edit was processed (albeit with an error)
+  }
+}

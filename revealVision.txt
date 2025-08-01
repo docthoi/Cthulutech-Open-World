@@ -1,0 +1,310 @@
+// fieldVision.gs
+
+/**
+ * Helper function to load a Set from PropertiesService.
+ * @param {string} propertyName The name of the property to load.
+ * @returns {Set<string>} The loaded Set, or a new empty Set if not found.
+ */
+function loadSetFromProperties(propertyName) {
+  const properties = PropertiesService.getScriptProperties();
+  const jsonString = properties.getProperty(propertyName);
+  if (jsonString) {
+    try {
+      const array = JSON.parse(jsonString);
+      return new Set(array);
+    } catch (e) {
+      Logger.log(`Error parsing property ${propertyName}: ${e.message}. Returning empty Set.`);
+      return new Set();
+    }
+  }
+  return new Set();
+}
+
+/**
+ * Helper function to save a Set to PropertiesService.
+ * @param {string} propertyName The name of the property to save.
+ * @param {Set<string>} dataSet The Set to save.
+ */
+function saveSetToProperties(propertyName, dataSet) {
+  const properties = PropertiesService.getScriptProperties();
+  const array = Array.from(dataSet); // Convert Set to Array
+  const jsonString = JSON.stringify(array);
+  properties.setProperty(propertyName, jsonString);
+}
+
+// Declare global variables for persistent state, initialized once when script loads
+let previouslyRevealedCellsA1 = loadSetFromProperties('previouslyRevealedCellsA1');
+let randomContentAppliedCellsA1 = loadSetFromProperties('randomContentAppliedCellsA1');
+
+/**
+ * Helper function to apply random Bestiary content or emoji to a cell.
+ * This function will now only be called when we are sure the cell is new or needs content.
+ * @param {GoogleAppsScript.Spreadsheet.Range} sheetCellRange The cell range object to update.
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} bestiarySheet The Bestiary sheet object.
+ * @param {number} bestiaryLastRow The last row index of the Bestiary sheet.
+ * @param {string[]} emojis The array of emojis to choose from.
+ */
+function applyRandomContentToCell(sheetCellRange, bestiarySheet, bestiaryLastRow, emojis) {
+  let contentSetByBestiary = false;
+  const cellA1 = sheetCellRange.getA1Notation();
+
+  // --- Bestiary Roll (separate d20, on a 1) ---
+  const d20RollBestiary = Math.floor(Math.random() * 20) + 1;
+  if (d20RollBestiary === 1) {
+    // Assuming Bestiary name in Col A, Description in Col B, and "On Map" ASCII art in Col W
+    const bestiaryRange = bestiarySheet.getRange(2, 1, bestiaryLastRow - 1, 23); // Extend range to include column W
+    const bestiaryValues = bestiaryRange.getValues();
+
+    const randomIndex = Math.floor(Math.random() * bestiaryValues.length);
+    const [bestiaryName, bestiaryDescription, , , , , , , , , , , , , , , , , , , , , bestiaryAsciiArt] = bestiaryValues[randomIndex]; // Destructure to get Bestiary Name, Description, and ASCII Art from column W (index 22)
+
+    // Get the rich text value to extract the hyperlink from Column A
+    const bestiaryNameCell = bestiarySheet.getRange(randomIndex + 2, 1); // +2 because data starts from row 2 and randomIndex is 0-based
+    const richTextValue = bestiaryNameCell.getRichTextValue();
+    let hyperlink = null;
+    if (richTextValue) {
+      const linkUrl = richTextValue.getLinkUrl();
+      if (linkUrl) {
+        hyperlink = linkUrl;
+      }
+    }
+
+    // Set the cell content to ASCII art from column W
+    sheetCellRange.setValue(bestiaryAsciiArt);
+    sheetCellRange.setNote(bestiaryDescription);
+
+    // Apply the hyperlink if found
+    if (hyperlink) {
+      const richText = SpreadsheetApp.newRichTextValue()
+        .setText(bestiaryAsciiArt)
+        .setLinkUrl(hyperlink)
+        .build();
+      sheetCellRange.setRichTextValue(richText);
+    }
+
+    contentSetByBestiary = true;
+    randomContentAppliedCellsA1.add(cellA1); // <--- ADD THIS LINE: Mark cell as having content
+    Logger.log(`Applied Bestiary: ${bestiaryName} (ASCII Art) to ${sheetCellRange.getA1Notation()}`);
+  }
+
+  // --- Emoji Roll (first d20, on 18-20, only if Bestiary didn't set content) ---
+  if (!contentSetByBestiary) {
+    const d20RollEmoji = Math.floor(Math.random() * 20) + 1;
+    if (d20RollEmoji >= 18) { // 18, 19, 20
+      const randomEmoji = emojis[Math.floor(Math.random() * emojis.length)];
+      sheetCellRange.setValue(randomEmoji);
+      sheetCellRange.clearNote(); // Clear any previous note if content changes
+      randomContentAppliedCellsA1.add(cellA1); // <--- ADD THIS LINE: Mark cell as having content
+      Logger.log(`Applied Emoji: ${randomEmoji} to ${sheetCellRange.getA1Notation()}`);
+    } else { // if neither Bestiary nor Emoji condition met
+      Logger.log(`DEBUG: Clearing content for ${cellA1} because random rolls failed.`);
+      sheetCellRange.clearContent();
+      sheetCellRange.clearNote();
+      Logger.log(`No random content applied to ${cellA1} (d20: ${d20RollEmoji}, Bestiary d20: ${d20RollBestiary})`);
+    }
+  }
+}
+
+
+/**
+ * Reveals the 3x3 vision field around the player character (Player).
+ * Applies emojis/bestiary based on d20 rolls (only once for new black cells),
+ * preserves content/checkboxes on special cells, and darkens old vision.
+ */
+function revealVisionField() {
+  Logger.log('--- revealVisionField start ---');
+
+  // Load the persistent sets from PropertiesService
+  let previouslyRevealedCellsA1 = loadSetFromProperties('previouslyRevealedCellsA1');
+  let randomContentAppliedCellsA1 = loadSetFromProperties('randomContentAppliedCellsA1');
+
+  Logger.log('randomContentAppliedCellsA1 size at start (from properties): ' + randomContentAppliedCellsA1.size);
+  Logger.log('previouslyRevealedCellsA1 size at start (from properties): ' + previouslyRevealedCellsA1.size);
+
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getActiveSheet();
+  const hiddenSheet = ss.getSheetByName(HIDDEN_SHEET_NAME);
+  if (!hiddenSheet) {
+    SpreadsheetApp.getUi().alert('Error', `Hidden dungeon state sheet ("${HIDDEN_SHEET_NAME}") not found. Please regenerate the dungeon.`, SpreadsheetApp.ButtonSet.OK);
+    Logger.log(`Error: Hidden sheet "${HIDDEN_SHEET_NAME}" not found for vision field.`);
+    return;
+  }
+
+  const DUNGEON_GRID_ROWS = DUNGEON_END_ROW - DUNGEON_START_ROW + 1;
+  const DUNGEON_GRID_COLS = DUNGEON_END_COL - DUNGEON_START_COL + 1;
+
+  let dungeonGrid;
+  try {
+    dungeonGrid = hiddenSheet.getRange(
+      DUNGEON_STATE_GRID_START_ROW,
+      DUNGEON_STATE_GRID_START_COL,
+      DUNGEON_GRID_ROWS,
+      DUNGEON_GRID_COLS
+    ).getValues();
+  } catch (e) {
+    SpreadsheetApp.getUi().alert('Error', `Failed to load dungeon grid from hidden sheet. Please regenerate the dungeon.`, SpreadsheetApp.ButtonSet.OK);
+    Logger.log(`Error reading dungeon grid from hidden sheet for vision field: ${e.message}`);
+    return;
+  }
+
+  let playerCurrentRowGrid = -1;
+  let playerCurrentColGrid = -1;
+  let playerFound = false;
+
+  const dungeonVisibleRange = sheet.getRange(
+    DUNGEON_START_ROW,
+    DUNGEON_START_COL,
+    DUNGEON_GRID_ROWS,
+    DUNGEON_GRID_COLS
+  );
+  const visibleDungeonValues = dungeonVisibleRange.getValues();
+
+  for (let r = 0; r < DUNGEON_GRID_ROWS; r++) {
+    for (let c = 0; c < DUNGEON_GRID_COLS; c++) {
+      if (visibleDungeonValues[r][c] === PLAYER_CHAR) {
+        playerCurrentRowGrid = r;
+        playerCurrentColGrid = c;
+        playerFound = true;
+        break;
+      }
+    }
+    if (playerFound) break;
+  }
+
+  if (!playerFound) {
+    SpreadsheetApp.getUi().alert('Error', 'Player character (𝕲) not found in the dungeon. Please ensure the dungeon is generated and 𝕲 is visible.', SpreadsheetApp.ButtonSet.OK);
+    Logger.log("Player character '𝕲' not found in the dungeon for vision field update.");
+    return;
+  }
+
+  const currentRevealedCellsA1 = new Set();
+  const bestiarySheet = ss.getSheetByName(BESTIARY_SHEET_NAME);
+  const bestiaryLastRow = bestiarySheet ? bestiarySheet.getLastRow() : 0;
+  // 1. Reveal 3x3 area around the player and collect currently visible cells
+  for (let dR = -1; dR <= 1; dR++) {
+    for (let dC = -1; dC <= 1; dC++) {
+      const targetRowGrid = playerCurrentRowGrid + dR;
+      const targetColGrid = playerCurrentColGrid + dC;
+
+      // Check if within dungeon boundaries
+      if (
+        targetRowGrid >= 0 && targetRowGrid < DUNGEON_GRID_ROWS &&
+        targetColGrid >= 0 && targetColGrid < DUNGEON_GRID_COLS
+      ) {
+        const sheetRow = DUNGEON_START_ROW + targetRowGrid;
+        const sheetCol = DUNGEON_START_COL + targetColGrid;
+        const sheetCell = sheet.getRange(sheetRow, sheetCol);
+        const cellA1 = sheetCell.getA1Notation();
+
+        const currentCellType = dungeonGrid[targetRowGrid][targetColGrid];
+        const currentCellValue = sheetCell.getValue();
+        const hasCheckbox = sheetCell.getDataValidation() && sheetCell.getDataValidation().getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX;
+        const cellBackgroundColor = sheetCell.getBackground(); // Get current background color
+
+        // Only process actual dungeon path cells (ROOM, CORRIDOR, or special cells)
+        if (currentCellType !== CELL_TYPE_EMPTY) {
+          currentRevealedCellsA1.add(cellA1); // Mark this cell as currently in vision
+
+          // Always set background to white when in vision, UNLESS it's a special colored cell
+          if (currentCellType !== CELL_TYPE_LIGHTGREEN_SPECIAL && currentCellType !== CELL_TYPE_LIGHTRED_SPECIAL) {
+            sheetCell.setBackground("#ffffff");
+          }
+
+          // Define conditions under which we should NOT apply random content or modify existing content
+          const shouldPreserveExistingContent =
+              (currentCellValue === PLAYER_CHAR) ||
+              (currentCellValue !== "") || // New condition: Cell already has content
+              hasCheckbox ||
+              (cellBackgroundColor === "#90ee90") || // New condition: Cell is light green
+              (cellBackgroundColor === "#f4cccc") || // New condition: Cell is light red
+              (currentCellType === CELL_TYPE_LIGHTGREEN_SPECIAL) ||
+              (currentCellType === CELL_TYPE_LIGHTRED_SPECIAL);
+
+          if (shouldPreserveExistingContent) {
+              // If it's the player cell, just ensure it has the PLAYER_CHAR and no note
+              if (currentCellValue === PLAYER_CHAR) {
+                sheetCell.setValue(PLAYER_CHAR);
+                sheetCell.clearNote();
+              }
+              // For other preserved content (checkbox, special cells, pre-existing content, specific colors), we do nothing to their content.
+              // They are not added to randomContentAppliedCellsA1 as they are not "random".
+              Logger.log(`Cell ${cellA1}: Preserving content. Value: "${currentCellValue}", HasCheckbox: ${hasCheckbox}, Background: ${cellBackgroundColor}, Type: ${currentCellType}`);
+          } else {
+              // This is a regular room/corridor cell (not player, no checkbox, not special colored, no existing content, not specific colors).
+              // Apply new random content ONLY IF it has not already received random content from our script.
+              if (!randomContentAppliedCellsA1.has(cellA1)) {
+                  Logger.log(`Cell ${cellA1}: Applying new random content. Value: "${currentCellValue}"`);
+                  applyRandomContentToCell(sheetCell, bestiarySheet, bestiaryLastRow, EMOJIS);
+                  randomContentAppliedCellsA1.add(cellA1); // Mark as random content applied
+              } else {
+                  Logger.log(`Cell ${cellA1}: Already has random content applied by script. Skipping new roll.`);
+              }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Darken previously revealed cells that are now outside the current 3x3 vision field
+  for (const cellA1 of previouslyRevealedCellsA1) {
+    if (!currentRevealedCellsA1.has(cellA1)) { // This cell is no longer in vision
+      const sheetCell = sheet.getRange(cellA1);
+      const row = sheetCell.getRow();
+      const col = sheetCell.getColumn();
+
+      const gridRow = row - DUNGEON_START_ROW;
+      const gridCol = col - DUNGEON_START_COL;
+      // Ensure it's within the overall dungeon bounds before trying to get dungeonGrid value
+      if (gridRow >= 0 && gridRow < DUNGEON_GRID_ROWS && gridCol >= 0 && gridCol < DUNGEON_GRID_COLS) {
+        const cellType = dungeonGrid[gridRow][gridCol];
+        const currentCellValue = sheetCell.getValue(); // Content *before* darkening
+
+        // Do NOT clear player character if it somehow lingered
+        if (currentCellValue === PLAYER_CHAR) {
+          continue;
+        }
+
+        const hasCheckbox = sheetCell.getDataValidation() && sheetCell.getDataValidation().getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX;
+        // Content is CLEARED ONLY if it was previously empty AND is not a checkbox/special cell type.
+        // This means any non-empty content (including previously rolled random content) will be remembered.
+        const shouldClearContentOnDarken =
+            (!hasCheckbox &&
+             cellType !== CELL_TYPE_LIGHTGREEN_SPECIAL &&
+             cellType !== CELL_TYPE_LIGHTRED_SPECIAL &&
+             currentCellValue === ""); // Only clear if it's not special/checkbox AND is currently empty
+
+        if (shouldClearContentOnDarken) {
+          sheetCell.clearContent();
+          sheetCell.clearNote();
+          // No need to delete from randomContentAppliedCellsA1 here, as we only clear if already empty.
+          Logger.log(`Cell ${cellA1}: Left vision, was empty, cleared content.`);
+        } else {
+          // Content is being remembered (either checkbox, special cell, or non-empty content).
+          // We are explicitly NOT clearing content if it was non-empty, so it persists on the black tile.
+          // No need to remove from randomContentAppliedCellsA1 here, as the content persists visually,
+          // which will prevent re-rolling when it becomes white again due to the `currentCellValue !== ""` check.
+          Logger.log(`Cell ${cellA1}: Left vision, preserving content ("${currentCellValue}").`);
+        }
+
+        // Darken background based on original cell type
+        if (cellType === CELL_TYPE_ROOM || cellType === CELL_TYPE_CORRIDOR) {
+          sheetCell.setBackground("black");
+        } else if (cellType === CELL_TYPE_EMPTY) {
+          sheetCell.setBackground("#434343");
+        }
+        // Special cells (lightgreen/lightred) will retain their color if set by dungeon generation.
+      }
+    }
+  }
+
+  // Update the set of previously revealed cells for the next turn
+  previouslyRevealedCellsA1 = currentRevealedCellsA1;
+  // Save the updated sets to PropertiesService for persistence
+  saveSetToProperties('previouslyRevealedCellsA1', previouslyRevealedCellsA1);
+  saveSetToProperties('randomContentAppliedCellsA1', randomContentAppliedCellsA1);
+  Logger.log('randomContentAppliedCellsA1 size at end (saved to properties): ' + randomContentAppliedCellsA1.size);
+  Logger.log('previouslyRevealedCellsA1 size at end (saved to properties): ' + previouslyRevealedCellsA1.size);
+  Logger.log('--- revealVisionField end ---');
+  SpreadsheetApp.flush(); // Ensure all changes are applied
+}

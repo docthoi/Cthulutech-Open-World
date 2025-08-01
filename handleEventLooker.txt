@@ -1,0 +1,254 @@
+/**
+ * This function contains the logic for handling checkbox edits related to event lookup
+ * and radio button behavior for Y17/Y18.
+ * It is designed to be called from an existing onEdit(e) function in your main script file.
+ *
+ * Key changes in this version:
+ * - AA16:AD16 is now a dropdown populated with all Column C contents that share the same
+ * event number as the randomly selected event.
+ * - When a user selects an option from the dropdown at AA16:AD16, the content in Z11:AD15
+ * will update to reflect the corresponding Column B value for the chosen Column C option.
+ * - **CRITICAL CHANGE:** The active event number is now stored and retrieved using `PropertiesService`
+ * for more robust persistence, instead of relying solely on cell AA17.
+ * - AA17 is still updated for visual debugging/confirmation but is no longer the primary source of truth.
+ * - The function now returns `true` if it handles the event (Z10 checkbox, AA16 dropdown change,
+ * or Y17/Y18 checkbox change), and `false` otherwise, allowing for modular `onEdit` processing.
+ * - Z17:AD19 now updates dynamically when Y17 or Y18 checkboxes are clicked,
+ * reflecting content from Column D or E respectively, based on the currently active event.
+ * - All Logger.log statements have been removed to improve execution speed.
+ *
+ * To set this up:
+ * 1. Create a new .gs file (e.g., 'eventLookup.gs') in your Google Apps Script project,
+ * or paste this into an existing file other than your main 'main.gs'.
+ * 2. Delete any existing code in that file and paste this entire code block.
+ * 3. Save the project (File > Save project).
+ * 4. In your 'main.gs' file, within your onEdit(e) function, ensure you have a line to call this function:
+ * if (handleEventLookup(e)) {
+ * return; // If handled, stop further processing
+ * }
+ *
+ * Prerequisites in your Google Sheet:
+ * - A sheet named "Event" containing your event data.
+ * - Column A: Event numbers (can repeat for the same event group).
+ * - Column B: Content for Z11:AD15 (this is now the primary content for this range).
+ * - Column C: Content for AA16:AD16 dropdown options.
+ * - Column D: Content for Z17:AD19 (if Y17 is checked).
+ * - Column E: Content for Z17:AD19 (if Y18 is checked).
+ * - At least one sheet with "Map" in its name (e.g., "Game Map", "World Map").
+ * - Insert checkboxes in cells Z10, Y17, and Y18 on one of your "Map" sheets.
+ * - Ensure AA16:AD16 is a merged cell if you want the dropdown to span that range visually.
+ */
+function handleEventLookup(e) {
+  const range = e.range; // The cell range that was edited
+  const sheet = range.getSheet(); // The sheet where the edit occurred
+  const sheetName = sheet.getName(); // The name of the sheet
+  const activeSpreadsheet = SpreadsheetApp.getActiveSpreadsheet(); // The active spreadsheet
+  const ui = SpreadsheetApp.getUi(); // The user interface object for alerts
+  const scriptProperties = PropertiesService.getScriptProperties(); // Get script properties service
+
+  let eventHandled = false; // Flag to indicate if the event was handled by this function
+
+  // --- Radio Button Logic for Y17 and Y18 ---
+  // This section ensures that only one of Y17 or Y18 can be checked at a time.
+  // It applies to any sheet that includes "Map" in its name.
+  if (sheetName.includes("Map")) {
+    // If Y17 is checked, uncheck Y18 on the same sheet
+    if (range.getA1Notation() === 'Y17' && range.isChecked()) {
+      sheet.getRange('Y18').uncheck();
+      eventHandled = true; // Mark as handled, as a radio button action occurred
+    }
+    // If Y18 is checked, uncheck Y17 on the same sheet
+    else if (range.getA1Notation() === 'Y18' && range.isChecked()) {
+      sheet.getRange('Y17').uncheck();
+      eventHandled = true; // Mark as handled, as a radio button action occurred
+    }
+  }
+
+  // --- Z10 Checkbox Trigger Logic ---
+  // This section executes when the checkbox at Z10 is checked.
+  // It performs the event lookup and sets up the dropdown.
+  if (range.getA1Notation() === 'Z10' && range.isChecked()) {
+    const eventSheet = activeSpreadsheet.getSheetByName('Event');
+
+    // Check if the "Event" sheet exists. If not, show an error and stop.
+    if (!eventSheet) {
+      ui.alert('Error', 'Sheet named "Event" not found! Please create a sheet named "Event" to use this feature.', ui.ButtonSet.OK);
+      range.uncheck(); // Uncheck Z10 to allow re-triggering after fixing the error
+      return true; // Indicate that this edit was processed (even if with an error)
+    }
+
+    // Read all data from columns A to E of the "Event" sheet.
+    const eventValues = eventSheet.getRange('A:E').getValues(); // Get all values as a 2D array
+
+    // Filter out empty rows and collect unique event numbers from Column A.
+    const uniqueEventNumbers = [...new Set(eventValues.filter(row => row[0] !== '').map(row => row[0]))];
+
+    // Check if any events are found in Column A. If not, show an alert and stop.
+    if (uniqueEventNumbers.length === 0) {
+      ui.alert('No Events', 'No events found in column A of the "Event" sheet. Please add event numbers.', ui.ButtonSet.OK);
+      range.uncheck();
+      return true; // Indicate that this edit was processed
+    }
+
+    // Select a random unique event number from the collected list.
+    const randomEventNumber = uniqueEventNumbers[Math.floor(Math.random() * uniqueEventNumbers.length)];
+
+    // Store the randomEventNumber using PropertiesService
+    scriptProperties.setProperty('activeEventNumber', String(randomEventNumber)); // Store as string
+
+    // Filter all event entries that match the selected random number.
+    const filteredEvents = eventValues.filter(row => row[0] === randomEventNumber);
+
+    // Safeguard: If no events are found for the selected number.
+    if (filteredEvents.length === 0) {
+      ui.alert('Error', 'Could not find events for the selected random number. Please check your "Event" sheet data.', ui.ButtonSet.OK);
+      range.uncheck();
+      return true; // Indicate that this edit was processed
+    }
+
+    // Get all unique Column C values for the selected event number to populate the dropdown.
+    const dropdownOptions = [...new Set(filteredEvents.map(row => row[2]).filter(option => option !== ''))]; // Column C values
+
+    // Select a random entry from the filtered events for initial display.
+    const selectedEvent = filteredEvents[Math.floor(Math.random() * filteredEvents.length)];
+    const initialContentC = selectedEvent[2]; // Initial content for AA16:AD16 dropdown (from Column C)
+    const initialContentB = selectedEvent[1]; // Initial content for Z11:AD15 (from Column B)
+
+    // Determine which content (Column D or E) to use based on Y17/Y18 checkbox state.
+    let contentDorE = '';
+    const mapSheets = activeSpreadsheet.getSheets().filter(s => s.getName().includes("Map"));
+
+    // Check if any "Map" sheets are found.
+    if (mapSheets.length === 0) {
+      ui.alert('No Map Sheets', 'No sheets with "Map" in their name found. Please ensure your target sheets are correctly named (e.g., "My Map Sheet").', ui.ButtonSet.OK);
+      range.uncheck();
+      return true; // Indicate that this edit was processed
+    }
+
+    // Use the first "Map" sheet to check Y17/Y18 states.
+    const firstMapSheet = mapSheets[0];
+    try {
+        const y17Checked = firstMapSheet.getRange('Y17').isChecked();
+        const y18Checked = firstMapSheet.getRange('Y18').isChecked();
+        if (y17Checked) {
+          contentDorE = selectedEvent[3]; // Content from Column D
+        } else if (y18Checked) {
+          contentDorE = selectedEvent[4]; // Content from Column E
+        }
+    } catch (e) {
+        ui.alert('Error', 'Could not read Y17 or Y18. Ensure they are valid checkboxes on a "Map" sheet. Error: ' + e.message, ui.ButtonSet.OK);
+        range.uncheck();
+        return true; // Indicate that this edit was processed
+    }
+
+    // Output the selected event data and set up dropdown for all "Map" sheets.
+    mapSheets.forEach(mapSheet => {
+      // For visual debugging, still write to AA17 but it's not the primary storage.
+      mapSheet.getRange('AA17').setValue(randomEventNumber).setBackground('#FFFFFF').setFontColor('#FFFFFF');
+
+      // Set up Data Validation for AA16 (which is the top-left cell of the merged AA16:AD16 range).
+      const rule = SpreadsheetApp.newDataValidation()
+          .requireValueInList(dropdownOptions) // Populate dropdown with unique Column C values
+          .setAllowInvalid(false) // Reject invalid input
+          .setHelpText('Select an event option from the list.')
+          .build();
+      mapSheet.getRange('AA16').setDataValidation(rule);
+
+      // Set the initial value of the dropdown (AA16) to the initially selected contentC.
+      mapSheet.getRange('AA16').setValue(initialContentC);
+
+      // Set content from Column B to Z11:AD15.
+      mapSheet.getRange('Z11:AD15').setValue(initialContentB);
+
+      // Set content from Column D or E to Z17:AD19.
+      mapSheet.getRange('Z17:AD19').setValue(contentDorE);
+    });
+
+    // Uncheck Z10 after processing to allow it to be clicked again for a new event.
+    range.uncheck();
+    eventHandled = true; // Mark as handled
+  }
+
+  // --- Handle Dropdown Selection at AA16 ---
+  // This section detects when the dropdown at AA16 is changed and updates Z11:AD15.
+  if (sheetName.includes("Map") && range.getA1Notation() === 'AA16') {
+    const selectedDropdownValue = range.getValue(); // The value selected from the dropdown
+    const storedEventNumber = scriptProperties.getProperty('activeEventNumber'); // Retrieve from PropertiesService
+
+    // Proceed only if a valid event number was stored.
+    if (storedEventNumber) {
+      const eventSheet = activeSpreadsheet.getSheetByName('Event');
+      if (!eventSheet) {
+        ui.alert('Error', 'Sheet named "Event" not found! Cannot update content.', ui.ButtonSet.OK);
+        return true; // Indicate that this edit was processed
+      }
+
+      const eventValues = eventSheet.getRange('A:E').getValues();
+
+      // Find the row in the Event sheet that matches the stored event number
+      // AND the selected dropdown value (from Column C).
+      // .find() returns the first matching row.
+      const matchingEventRow = eventValues.find(row =>
+        String(row[0]) === String(storedEventNumber) && String(row[2]) === String(selectedDropdownValue) // Ensure string comparison
+      );
+
+      if (matchingEventRow) {
+        const contentBForDisplay = matchingEventRow[1]; // Get content from Column B
+        sheet.getRange('Z11:AD15').setValue(contentBForDisplay); // Update Z11:AD15 with Column B content
+        eventHandled = true; // Mark as handled
+      } else {
+        // This indicates a data inconsistency if the dropdown options were correctly generated.
+        ui.alert('Error', 'Could not find matching event data for the selected dropdown value. Please check your "Event" sheet data consistency.', ui.ButtonSet.OK);
+        eventHandled = true; // Mark as handled, as an attempt was made
+      }
+    }
+  }
+
+  // --- Handle Y17 or Y18 Checkbox Change ---
+  // This section updates Z17:AD19 when Y17 or Y18 is clicked.
+  if (sheetName.includes("Map") && (range.getA1Notation() === 'Y17' || range.getA1Notation() === 'Y18')) {
+    const storedEventNumber = scriptProperties.getProperty('activeEventNumber'); // Retrieve from PropertiesService
+
+    if (storedEventNumber) {
+      const eventSheet = activeSpreadsheet.getSheetByName('Event');
+      if (!eventSheet) {
+        ui.alert('Error', 'Sheet named "Event" not found! Cannot update content.', ui.ButtonSet.OK);
+        return true;
+      }
+
+      const eventValues = eventSheet.getRange('A:E').getValues();
+      // Find the specific event entry that was initially selected and is currently active
+      // (based on the stored event number and the current AA16 dropdown value).
+      // We need to find the *exact* row that was used to set the initial state or is currently selected.
+      const currentDropdownValue = sheet.getRange('AA16').getValue();
+
+      const activeEventEntry = eventValues.find(row =>
+          String(row[0]) === String(storedEventNumber) && String(row[2]) === String(currentDropdownValue) // Ensure string comparison
+      );
+
+      if (activeEventEntry) {
+        let contentDorE = '';
+        const y17Checked = sheet.getRange('Y17').isChecked();
+        const y18Checked = sheet.getRange('Y18').isChecked();
+
+        if (y17Checked) {
+          contentDorE = activeEventEntry[3]; // Content from Column D
+        } else if (y18Checked) {
+          contentDorE = activeEventEntry[4]; // Content from Column E
+        }
+
+        sheet.getRange('Z17:AD19').setValue(contentDorE);
+        eventHandled = true; // Mark as handled
+      } else {
+        ui.alert('Error', 'Could not find active event data to update Z17:AD19. Please ensure Z10 has been clicked first and data is consistent.', ui.ButtonSet.OK);
+        eventHandled = true;
+      }
+    } else {
+        // If activeEventNumber is empty, it means Z10 hasn't been clicked yet to set an event.
+        // We don't want to show an error for just clicking Y17/Y18 if no event is active.
+        // The radio button logic already handles the unchecking.
+    }
+  }
+
+  return eventHandled; // Return whether any significant event was handled
+}

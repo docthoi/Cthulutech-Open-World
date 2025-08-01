@@ -1,0 +1,219 @@
+/**
+ * This script contains the function to automatically move monsters
+ * within the dungeon on the Google Sheet.
+ *
+ * It reads monster positions from the hidden '_MonsterPositions_' sheet,
+ * determines valid movement areas (rooms/corridors), moves the monsters,
+ * and updates their positions on both the map and the '_MonsterPositions_' sheet.
+ *
+ * To use this script:
+ * 1. Create a new .gs file in your Apps Script project (e.g., `moveMonsters.gs`)
+ * and paste this code into it.
+ * 2. Set up a time-driven trigger to run the `moveMonsters` function periodically.
+ * (See instructions below the code block for trigger setup).
+ *
+ * NOTE: The minimum reliable interval for Apps Script time-driven triggers is 1 minute.
+ */
+function moveMonsters() {
+  Logger.log("moveMonsters function started.");
+
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+
+  // Retrieve the name of the last active map sheet from script properties
+  const scriptProperties = PropertiesService.getScriptProperties();
+  const lastActiveMapSheetName = scriptProperties.getProperty('lastActiveMapSheet');
+
+  let mapSheet;
+  if (lastActiveMapSheetName) {
+    mapSheet = spreadsheet.getSheetByName(lastActiveMapSheetName);
+    if (!mapSheet) {
+      Logger.log(`Error: The last active map sheet '${lastActiveMapSheetName}' was not found. Cannot move monsters.`);
+      return;
+    }
+  } else {
+    Logger.log("Error: No 'lastActiveMapSheet' property found. Please generate the maze first.");
+    return;
+  }
+  
+  const monsterPositionsSheet = spreadsheet.getSheetByName('_MonsterPositions_');
+
+  if (!monsterPositionsSheet) {
+    Logger.log("Error: '_MonsterPositions_' sheet not found. Monsters not initialized.");
+    return;
+  }
+
+  // --- Configuration (must match generateMaze.gs) ---
+  const mazeStartRow = 2; // Row index for E2
+  const mazeStartCol = 5; // Column index for E (5th column)
+  const mazeEndRow = 10;  // Row index for N10
+  const mazeEndCol = 14;  // Column index for N (14th column)
+  const numRows = mazeEndRow - mazeStartRow + 1; // 9 rows (2 to 10)
+  const numCols = mazeEndCol - mazeStartCol + 1; // 10 columns (5 to 14)
+
+  // Define the colors used for rooms, spawn, and exit
+  const walkableColors = ['#ffffff', '#f4cccc', '#b7e1cd']; // White, Spawn, Exit colors
+
+  // --- Reconstruct the dungeon grid (room/wall layout) ---
+  // We need to know which cells are walkable (white, spawn, or exit background)
+  const dungeonRange = mapSheet.getRange(mazeStartRow, mazeStartCol, numRows, numCols);
+  const backgroundColors = dungeonRange.getBackgrounds(); // Get all background colors in the dungeon area
+
+  const grid = Array(numRows).fill(null).map(() => Array(numCols).fill('wall')); // Initialize grid
+
+  for (let r = 0; r < numRows; r++) {
+    for (let c = 0; c < numCols; c++) {
+      // If the cell's background is one of the walkable colors, it's considered a walkable 'room'
+      if (walkableColors.includes(backgroundColors[r][c].toLowerCase())) {
+        grid[r][c] = 'room'; // 'room' signifies a walkable path (room or corridor)
+      }
+    }
+  }
+  Logger.log("Dungeon grid (walkable areas) reconstructed.");
+
+  // --- Read existing monster data from _MonsterPositions_ sheet ---
+  // Get all data starting from row 2 (skipping headers)
+  const lastRow = monsterPositionsSheet.getLastRow();
+  if (lastRow < 2) { // No monsters or only headers
+    Logger.log("No monster data found in '_MonsterPositions_' sheet. Exiting.");
+    return;
+  }
+  // Now reading 6 columns (A:F) from _MonsterPositions_
+  const monsterDataRange = monsterPositionsSheet.getRange(2, 1, lastRow - 1, 6); 
+  const currentMonsters = monsterDataRange.getValues().map(row => ({
+    name: row[0],
+    row: row[1], // Absolute row on the map sheet
+    col: row[2], // Absolute col on the map sheet
+    spriteText: row[3], // This will often be empty now, as the image is in RichTextValue
+    hyperlink: row[4],
+    originalSpriteSourceCell: row[5] // The A1 notation of the original image/sprite cell
+  }));
+  Logger.log(`Found ${currentMonsters.length} monsters to move.`);
+
+  // --- Perform Movement for Each Monster ---
+  const updatedMonsterPositions = []; // To store new positions for writing back to sheet
+
+  for (const monster of currentMonsters) {
+    // Clear the monster from its current position on the map
+    // First, restore the original background color of the cell the monster is moving FROM
+    const oldCell = mapSheet.getRange(monster.row, monster.col);
+    const originalCellBackgroundColor = oldCell.getBackground().toLowerCase();
+    oldCell.clearContent().clearNote(); // Clear content and note first
+    oldCell.setBackground(originalCellBackgroundColor); // Restore background
+    Logger.log(`  Cleared monster '${monster.name}' from ${oldCell.getA1Notation()}. Restored background to ${originalCellBackgroundColor}.`);
+
+    // Convert absolute coordinates to relative grid coordinates
+    const currentRelativeRow = monster.row - mazeStartRow;
+    const currentRelativeCol = monster.col - mazeStartCol;
+
+    // Determine valid adjacent moves (including staying in place if no valid moves or path is blocked)
+    const possibleMoves = [
+      { dr: -1, dc: 0 }, // Up
+      { dr: 1, dc: 0 },  // Down
+      { dr: 0, dc: -1 }, // Left
+      { dr: 0, dc: 1 },  // Right
+      { dr: 0, dc: 0 }   // Stay in place (fallback to not move)
+    ];
+
+    const validNewPositions = [];
+
+    for (const move of possibleMoves) {
+      const newRelativeRow = currentRelativeRow + move.dr;
+      const newRelativeCol = currentRelativeCol + move.dc;
+
+      // Check if new position is within dungeon bounds and is a walkable 'room'
+      if (newRelativeRow >= 0 && newRelativeRow < numRows &&
+          newRelativeCol >= 0 && newRelativeCol < numCols &&
+          grid[newRelativeRow][newRelativeCol] === 'room') {
+        
+        // Check if the target cell is not the start or finish point (by color)
+        const newAbsoluteRow = mazeStartRow + newRelativeRow;
+        const newAbsoluteCol = mazeStartCol + newRelativeCol;
+
+        const targetCellBackgroundColor = mapSheet.getRange(newAbsoluteRow, newAbsoluteCol).getBackground().toLowerCase();
+        if (targetCellBackgroundColor !== '#f4cccc' && targetCellBackgroundColor !== '#b7e1cd') {
+          validNewPositions.push({
+            relativeRow: newRelativeRow,
+            relativeCol: newRelativeCol,
+            absoluteRow: newAbsoluteRow,
+            absoluteCol: newAbsoluteCol
+          });
+        }
+      }
+    }
+
+    // DEBUG LOG: Check content of validNewPositions
+    Logger.log(`  DEBUG for '${monster.name}': Valid new positions found: ${JSON.stringify(validNewPositions.map(p => `[R:${p.absoluteRow},C:${p.absoluteCol}]`))}`);
+
+
+    let newMonsterAbsoluteRow = monster.row;
+    let newMonsterAbsoluteCol = monster.col;
+
+    if (validNewPositions.length > 0) {
+      // Pick a random valid position
+      const chosenMove = validNewPositions[Math.floor(Math.random() * validNewPositions.length)];
+      newMonsterAbsoluteRow = chosenMove.absoluteRow;
+      newMonsterAbsoluteCol = chosenMove.absoluteCol;
+      Logger.log(`  Monster '${monster.name}' moved from [R:${monster.row}, C:${monster.col}] to [R:${newMonsterAbsoluteRow}, C:${newMonsterAbsoluteCol}].`);
+    } else {
+      Logger.log(`  Monster '${monster.name}' has no valid moves, staying at [R:${monster.row}, C:${monster.col}].`);
+    }
+
+    // Update monster's position on the map sheet
+    const newMonsterCell = mapSheet.getRange(newMonsterAbsoluteRow, newMonsterAbsoluteCol);
+    
+    // Ensure the new cell's background is a walkable color if it was changed
+    const newCellCurrentBg = newMonsterCell.getBackground().toLowerCase();
+    if (!walkableColors.includes(newCellCurrentBg)) {
+        newMonsterCell.setBackground('white');
+        Logger.log(`  Set new monster cell ${newMonsterCell.getA1Notation()} background to white before placing monster.`);
+    }
+
+    // Retrieve the original RichTextValue (image or text) from the stored source cell
+    // This handles both image sprites on 'Map' and text sprites on 'Map SFW'
+    const originalSourceRichTextValue = mapSheet.getRange(monster.originalSpriteSourceCell).getRichTextValue();
+    let finalRichTextValueBuilder;
+
+    if (originalSourceRichTextValue) {
+        finalRichTextValueBuilder = originalSourceRichTextValue.copy();
+    } else {
+        // Fallback: If original source is empty/null, use empty text
+        finalRichTextValueBuilder = SpreadsheetApp.newRichTextValue().setText('').build();
+        Logger.log(`  WARNING: Could not retrieve original RichTextValue from ${monster.originalSpriteSourceCell}. Using empty sprite.`);
+    }
+
+    if (monster.hyperlink) {
+      finalRichTextValueBuilder.setLinkUrl(monster.hyperlink);
+    }
+    newMonsterCell.setRichTextValue(finalRichTextValueBuilder.build());
+    
+    if (monster.name) {
+      newMonsterCell.setNote(monster.name);
+    }
+    Logger.log(`  Placed sprite for '${monster.name}' (from ${monster.originalSpriteSourceCell}) into dungeon cell: ${newMonsterCell.getA1Notation()}.`);
+    
+    // Add to the list for updating the _MonsterPositions_ sheet
+    updatedMonsterPositions.push([
+      monster.name,
+      newMonsterAbsoluteRow,
+      newMonsterAbsoluteCol,
+      '', // SpriteText is now handled by RichTextValue from source
+      monster.hyperlink,
+      monster.originalSpriteSourceCell // Ensure original source A1 is preserved
+    ]);
+  }
+
+  // --- Overwrite _MonsterPositions_ sheet with updated data ---
+  monsterPositionsSheet.clearContents(); // Clear old data including headers
+  monsterPositionsSheet.getRange('A1:F1').setValues([ // Ensure header matches new columns
+    ['MonsterName', 'Row', 'Col', 'SpriteText', 'Hyperlink', 'OriginalSpriteSourceCell']
+  ]).setFontWeight('bold'); // Rewrite headers
+
+  if (updatedMonsterPositions.length > 0) {
+    monsterPositionsSheet.getRange(2, 1, updatedMonsterPositions.length, updatedMonsterPositions[0].length)
+                         .setValues(updatedMonsterPositions);
+    Logger.log(`Updated ${updatedMonsterPositions.length} monster positions in _MonsterPositions_ sheet.`);
+  }
+
+  SpreadsheetApp.flush(); // This forces all pending UI changes to be applied.
+  Logger.log("moveMonsters function finished.");
+}

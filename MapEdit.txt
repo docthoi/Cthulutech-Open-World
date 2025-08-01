@@ -1,0 +1,73 @@
+/**
+ * Handles manual edits within the battle map range (AX16:BQ35) on "PC" sheets
+ * and mirrors these edits across all other visible "PC" sheets, including cell value,
+ * fill color, and text color. It correctly handles both single cell and range cut/paste operations.
+ * @param {GoogleAppsScript.Events.SheetsOnEdit} e The event object from the onEdit trigger.
+ * @returns {boolean} True if the edit was handled by this function, false otherwise.
+ */
+function handleMapCellEdit(e) {
+  const sheet = e.source.getActiveSheet();
+  const range = e.range;
+
+  // Check if the edited sheet name contains "PC" (case-insensitive)
+  // If not a PC sheet, return false immediately.
+  if (!sheet.getName().toUpperCase().includes("PC")) {
+    return false;
+  }
+
+  // Define the battle map range (AX16:BQ35)
+  // AX is column 50, BQ is column 69
+  const mapStartRow = 16;
+  const mapEndRow = 35;
+  const mapStartCol = 50; // Column AX
+  const mapEndCol = 69;   // Column BQ
+
+  const editedStartRow = range.getRow();
+  const editedStartCol = range.getColumn();
+  const editedNumRows = range.getNumRows();
+  const editedNumCols = range.getNumColumns();
+
+  // Check if the edited range's top-left corner is within the battle map range.
+  // This is a pragmatic check to ensure that edits conceptually part of the map are handled.
+  if (editedStartRow >= mapStartRow && editedStartRow <= mapEndRow &&
+      editedStartCol >= mapStartCol && editedStartCol <= mapEndCol) {
+
+    const editedValues = range.getValues(); // Get 2D array of values
+    let editedBackgroundColors = range.getBackgrounds(); // Get 2D array of background colors
+    let editedFontColors = range.getFontColors(); // Get 2D array of font colors
+
+    // Iterate through the edited range to ensure that if a cell's value is empty
+    // (e.g., due to a cut operation), its corresponding background and font colors
+    // are explicitly set to default white and black for mirroring.
+    for (let r = 0; r < editedNumRows; r++) {
+      for (let c = 0; c < editedNumCols; c++) {
+        if (editedValues[r][c] === "") {
+          editedBackgroundColors[r][c] = "#ffffff"; // Standard white background
+          editedFontColors[r][c] = "#000000";     // Standard black font color
+        }
+      }
+    }
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const allSheets = ss.getSheets();
+
+    for (const targetSheet of allSheets) {
+      // Only mirror to other "PC" sheets, excluding the source sheet itself,
+      // and ensuring the target sheet is not hidden (like "BattleMapState").
+      if (targetSheet.getName().toUpperCase().includes("PC") &&
+          targetSheet.getName() !== sheet.getName() &&
+          !targetSheet.isSheetHidden()) {
+
+        // Get the corresponding range on the target sheet
+        const targetRange = targetSheet.getRange(editedStartRow, editedStartCol, editedNumRows, editedNumCols);
+
+        // Set values, background colors, and font colors for the entire range
+        targetRange.setValues(editedValues);
+        targetRange.setBackgrounds(editedBackgroundColors);
+        targetRange.setFontColors(editedFontColors);
+      }
+    }
+    return true; // Indicate that the edit was handled
+  }
+  return false; // Indicate that the edit was not within the battle map range
+}

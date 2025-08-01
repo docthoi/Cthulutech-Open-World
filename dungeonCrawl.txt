@@ -1,0 +1,640 @@
+// dungeonCrawl.gs
+
+/**
+ * Global constants for dungeon boundaries.
+ * AX16:BQ35
+ * AX is column 50
+ * BQ is column 69
+ */
+const DUNGEON_START_ROW = 16;
+const DUNGEON_START_COL = 50; // AX
+const DUNGEON_END_ROW = 35;
+const DUNGEON_END_COL = 69; // BQ
+const HIDDEN_SHEET_NAME = "DungeonState";
+const DUNGEON_STATE_ROOMS_CELL = "A1"; // Cell to store JSON string of rooms data
+const DUNGEON_STATE_GRID_START_ROW = 2;
+// Starting row for dungeonGrid data in hidden sheet (e.g., A2)
+const DUNGEON_STATE_GRID_START_COL = 1;
+// Starting column for dungeonGrid data (e.g., A)
+
+// Calculate dungeon dimensions globally to ensure accessibility
+const DUNGEON_GRID_ROWS = DUNGEON_END_ROW - DUNGEON_START_ROW + 1;
+const DUNGEON_GRID_COLS = DUNGEON_END_COL - DUNGEON_START_COL + 1;
+
+// Define cell types for our internal dungeon grid
+const CELL_TYPE_EMPTY = 0;
+const CELL_TYPE_ROOM = 1;
+const CELL_TYPE_CORRIDOR = 2;
+// New cell types for special colored cells
+const CELL_TYPE_LIGHTGREEN_SPECIAL = 3;
+const CELL_TYPE_LIGHTRED_SPECIAL = 4;
+
+// Constants for Bestiary sheet
+const BESTIARY_SHEET_NAME = "Bestiary";
+const BESTIARY_NAME_COL = 1;    // Column A
+const BESTIARY_CONTENT_COL = 23; // Column W
+
+// Global emoji list
+const EMOJIS = ['🕋', '𓈈', '𖨆', '☣', '🏽', '🛏', '🛢', '🖲', '☢'];
+
+/**
+ * Handles the click on the dungeon generation trigger cell (BD14).
+ * This function is intended to be called by the onEdit trigger in main.gs.
+ *
+ * @param {GoogleAppsScript.Events.SheetsOnEdit} e The onEdit event object.
+ * @returns {boolean} True if the dungeon generation was handled, false otherwise.
+ */
+function handleDungeonClick(e) {
+  const range = e.range;
+  const sheet = range.getSheet();
+  // BD is column 56, row 14
+  // Check if the edited cell is BD14 in the active sheet
+  if (sheet.getName() === SpreadsheetApp.getActiveSpreadsheet().getActiveSheet().getName() &&
+      range.getRow() === 14 &&
+      range.getColumn() === 56) {
+
+    Logger.log("BD14 click detected. Regenerating dungeon."); // Adjust log message
+
+    // Clear specific Script Properties before regenerating
+    const scriptProperties = PropertiesService.getScriptProperties();
+    scriptProperties.deleteProperty('previouslyRevealedCellsA1');
+    scriptProperties.deleteProperty('randomContentAppliedCellsA1');
+    Logger.log('Cleared previouslyRevealedCellsA1 and randomContentAppliedCellsA1 from Script Properties.');
+
+    // Call the functions to clear and generate the dungeon
+    clearDungeonAndCheckboxes();
+    generateDungeon();
+
+    // Clear content of BD14 *after* dungeon generation is complete
+    range.clearContent(); // <--- MOVE IT HERE!
+    Logger.log("BD14 cleared after dungeon generation."); // Add a log for clarity
+
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Clears the dungeon area (AX16:BQ35) and any checkboxes *within that specific area*.
+ * Also clears any cell content (emojis, Bestiary entries) and notes within the dungeon area.
+ */
+function clearDungeonAndCheckboxes() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getActiveSheet();
+
+  Logger.log("Clearing previous dungeon and checkboxes within AX16:BQ35.");
+  // Clear the dungeon area by setting background to dark gray and clearing borders.
+  const dungeonRange = sheet.getRange(
+    DUNGEON_START_ROW,
+    DUNGEON_START_COL,
+    DUNGEON_GRID_ROWS,
+    DUNGEON_GRID_COLS
+  );
+  dungeonRange.setBackground("#434343"); // Set to dark gray for empty cells
+  dungeonRange.setBorder(false, false, false, false, false, false);
+  dungeonRange.clearContent(); // Clear any existing text, including emojis and Bestiary entries
+  dungeonRange.clearNote();    // Clear any existing notes
+
+  // Clear all checkboxes *within the dungeon area (AX16:BQ35)*
+  try {
+    // Get the range specifically for the dungeon to check for and clear checkboxes
+    const checkboxesToClearRange = sheet.getRange(
+      DUNGEON_START_ROW,
+      DUNGEON_START_COL,
+      DUNGEON_GRID_ROWS,
+      DUNGEON_GRID_COLS
+    );
+    // Only proceed if the range has actual cells (not zero rows/columns)
+    if (checkboxesToClearRange.getNumRows() > 0 && checkboxesToClearRange.getNumColumns() > 0) {
+      const dataValidations = checkboxesToClearRange.getDataValidations();
+      // Iterate through the cells within the dungeon range to find and remove checkboxes
+      for (let r = 0; r < dataValidations.length; r++) {
+        for (let c = 0; c < dataValidations[0].length; c++) {
+          const rule = dataValidations[r][c];
+          if (rule && rule.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX) {
+            // Get the specific cell within the sheet corresponding to the current grid position
+            const cell = sheet.getRange(
+              checkboxesToClearRange.getRow() + r,
+              checkboxesToClearRange.getColumn() + c
+            );
+            cell.clearDataValidations(); // This completely removes the checkbox functionality
+            // cell.clearContent() and cell.clearNote() are already covered by dungeonRange.clearContent/Note()
+          }
+        }
+      }
+      Logger.log("Checkboxes within AX16:BQ35 cleared (content and validation rule removed).");
+    } else {
+      Logger.log("Dungeon range has no cells, skipping checkbox clearing within it.");
+    }
+  } catch (e) {
+    Logger.log("Error clearing checkboxes within dungeon range: " + e.message + ". This might happen if there are no data validations or unexpected sheet state.");
+  }
+}
+
+/**
+ * Handles clicks on checkboxes within dungeon rooms.
+ * Triggered by an onEdit event.
+ * @param {GoogleAppsScript.Events.SheetsOnEdit} e The event object.
+ */
+function handleRoomCheckboxClick(e) {
+  Logger.log('handleRoomCheckboxClick function started.');
+
+  const range = e.range;
+  const sheet = range.getSheet();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  Logger.log(`Edited cell A1: ${range.getA1Notation()}`);
+  Logger.log(`Edited sheet name: ${sheet.getName()}`);
+  Logger.log(`First sheet name: ${ss.getSheets()[0].getName()}`);
+  Logger.log(`Dungeon start row: ${DUNGEON_START_ROW}, end row: ${DUNGEON_END_ROW}`);
+  Logger.log(`Dungeon start col: ${DUNGEON_START_COL}, end col: ${DUNGEON_END_COL}`);
+
+  // Corrected Condition: Ensure we are NOT on the hidden sheet and ARE within dungeon boundaries
+  if (sheet.getName() === HIDDEN_SHEET_NAME || // <--- CHANGED THIS LINE
+      range.getRow() < DUNGEON_START_ROW || range.getRow() > DUNGEON_END_ROW ||
+      range.getColumn() < DUNGEON_START_COL || range.getColumn() > DUNGEON_END_COL) {
+    Logger.log('Condition met: Not a dungeon cell on the main sheet or it is the hidden sheet. Returning early.');
+    return;
+  }
+  Logger.log(`Checkbox click detected at ${range.getA1Notation()}. Value: ${e.value}`);
+
+
+  // Check if the edited cell is a checkbox and its value is true (i.e., just checked)
+  const validation = range.getDataValidation();
+  if (validation && validation.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX && e.value === "TRUE") {
+    Logger.log(`Checkbox at ${range.getA1Notation()} in ${sheet.getName()} was checked.`);
+
+    // --- Load dungeon state ---
+    const hiddenSheet = ss.getSheetByName(HIDDEN_SHEET_NAME);
+    if (!hiddenSheet) {
+      Logger.log("Hidden dungeon state sheet not found.");
+      return;
+    }
+
+    const roomsJson = hiddenSheet.getRange(DUNGEON_STATE_ROOMS_CELL).getValue();
+    const dungeonGridData = hiddenSheet.getRange(DUNGEON_STATE_GRID_START_ROW, DUNGEON_STATE_GRID_START_COL, DUNGEON_GRID_ROWS, DUNGEON_GRID_COLS).getValues();
+
+    if (!roomsJson || !dungeonGridData) {
+      Logger.log("Dungeon state data is incomplete or missing.");
+      return;
+    }
+
+    const rooms = JSON.parse(roomsJson);
+    // Convert dungeonGridData (array of arrays) back to the 2D grid structure
+    const dungeonGrid = dungeonGridData;
+
+    // Determine the grid coordinates of the clicked checkbox
+    const clickedRowGrid = range.getRow() - DUNGEON_START_ROW;
+    const clickedColGrid = range.getColumn() - DUNGEON_START_COL;
+
+    // Find which room the clicked checkbox belongs to
+    let foundRoom = null;
+    for (const room of rooms) {
+      if (clickedRowGrid >= room.startRowGrid && clickedRowGrid <= room.endRowGrid &&
+          clickedColGrid >= room.startColGrid && clickedColGrid <= room.endColGrid) {
+        foundRoom = room;
+        break;
+      }
+    }
+
+    if (foundRoom) {
+      const cellsToColorWhiteA1 = []; // This line MUST be present
+      const revealedCells = new Set(); // This line MUST be present
+
+      // This entire helper function block MUST be present
+      const addCellToReveal = (r, c, maxRows, maxCols) => {
+        if (r >= 0 && r < maxRows && c >= 0 && c < maxCols) {
+          const cellKey = `${r},${c}`;
+          if (!revealedCells.has(cellKey)) {
+            cellsToColorWhiteA1.push(sheet.getRange(DUNGEON_START_ROW + r, DUNGEON_START_COL + c).getA1Notation());
+            revealedCells.add(cellKey);
+          }
+        }
+      };
+
+      // Cache Bestiary sheet for multiple lookups
+      const bestiarySheet = ss.getSheetByName(BESTIARY_SHEET_NAME);
+      const bestiaryLastRow = bestiarySheet ? bestiarySheet.getLastRow() : 0;
+
+      // Access it directly, do NOT redeclare it here.
+      Logger.log('randomContentAppliedCellsA1 size at start (from properties): ' + randomContentAppliedCellsA1.size);
+
+      // 3. Reveal ONLY cells within the foundRoom's boundaries and handle emoji/bestiary placement
+      for (let r = foundRoom.startRowGrid; r <= foundRoom.endRowGrid; r++) {
+        for (let c = foundRoom.startColGrid; c <= foundRoom.endColGrid; c++) {
+          const currentCellType = dungeonGrid[r][c];
+          // Only reveal actual room cells (CELL_TYPE_ROOM) and corridors, but not special cells
+          if (currentCellType === CELL_TYPE_ROOM || currentCellType === CELL_TYPE_CORRIDOR) {
+            const sheetCellRange = sheet.getRange(DUNGEON_START_ROW + r, DUNGEON_START_COL + c);
+            const cellA1 = sheetCellRange.getA1Notation();
+
+            // --- NEW: Only apply random content if it hasn't been applied to this cell before ---
+            if (!randomContentAppliedCellsA1.has(cellA1)) {
+              // Apply random content using the helper function (now the one from revealVision.txt)
+              applyRandomContentToCell(sheetCellRange, bestiarySheet, bestiaryLastRow, EMOJIS);
+              // The applyRandomContentToCell function itself adds the cell to randomContentAppliedCellsA1
+              // so we don't need to add it here explicitly.
+            } else {
+              Logger.log(`Cell ${cellA1} already has content, skipping re-roll.`);
+            }
+
+            // Always add cell to list for background coloring (even if content was set)
+            // This must be done AFTER content/emoji, as setBackground does not clear content.
+            // This part maintains the visual "turning white" aspect.
+            // Assuming addCellToReveal sets background to white or similar light color.
+            addCellToReveal(r, c, DUNGEON_GRID_ROWS, DUNGEON_GRID_COLS);
+          }
+        }
+      }
+      // Assuming addCellsToReveal is called after the loop to apply changes.
+      // Make sure the background changes are applied effectively.
+
+      // --- NEW: Save the updated set of cells with content applied ---
+      saveSetToProperties('randomContentAppliedCellsA1', randomContentAppliedCellsA1);
+      Logger.log('randomContentAppliedCellsA1 size at end (saved to properties): ' + randomContentAppliedCellsA1.size);
+
+    } else {
+      Logger.log(`No room found for clicked checkbox at ${range.getA1Notation()}`);
+    }
+  }
+}
+/**
+ * Generates a new dungeon map within the defined boundaries (AX16:BQ35).
+ * Rooms and corridors are filled black. Borders are drawn around the combined shape.
+ * This version also persists the dungeonGrid and rooms array to a hidden sheet.
+ */
+function generateDungeon() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getActiveSheet();
+  Logger.log(`Generating dungeon within bounds: R${DUNGEON_START_ROW}-${DUNGEON_END_ROW}, C${DUNGEON_START_COL}-${DUNGEON_END_COL}`);
+
+  // Use globally defined dungeon dimensions
+  const dungeonRows = DUNGEON_GRID_ROWS;
+  const dungeonCols = DUNGEON_GRID_COLS;
+
+  // Initialize a 2D grid to represent the dungeon layout
+  // Value will be CELL_TYPE_EMPTY, CELL_TYPE_ROOM, or CELL_TYPE_CORRIDOR
+  const dungeonGrid = Array(dungeonRows).fill(0).map(() => Array(dungeonCols).fill(CELL_TYPE_EMPTY));
+  // Initialize all cells in the dungeon area to dark gray 3 color (empty space)
+  const dungeonRange = sheet.getRange(
+    DUNGEON_START_ROW,
+    DUNGEON_START_COL,
+    dungeonRows,
+    dungeonCols
+  );
+  dungeonRange.setBackground("#434343");
+  dungeonRange.setBorder(false, false, false, false, false, false);
+
+  // 1. Populate 2d4 rooms
+  const numRooms = Math.floor(Math.random() * 4) + Math.floor(Math.random() * 4) + 2;
+  const rooms = [];
+
+  Logger.log(`Attempting to create ${numRooms} rooms.`);
+  for (let i = 0; i < numRooms; i++) {
+    let roomCreated = false;
+    let attempts = 0;
+    const MAX_ROOM_ATTEMPTS = 50;
+
+    while (!roomCreated && attempts < MAX_ROOM_ATTEMPTS) {
+      attempts++;
+      const roomWidth = Math.floor(Math.random() * (9 - 3 + 1)) + 3;
+      const roomHeight = Math.floor(Math.random() * (9 - 3 + 1)) + 3;
+      if (roomHeight > dungeonRows || roomWidth > dungeonCols) {
+        Logger.log(`Skipping: Room H${roomHeight}xW${roomWidth} is too large for the dungeon bounds. Retrying.`);
+        continue;
+      }
+
+      const roomStartRowGrid = Math.floor(Math.random() * (dungeonRows - roomHeight + 1));
+      const roomStartColGrid = Math.floor(Math.random() * (dungeonCols - roomWidth + 1));
+
+      const roomEndRowGrid = roomStartRowGrid + roomHeight - 1;
+      const roomEndColGrid = roomStartColGrid + roomWidth - 1;
+
+      Logger.log(`  Attempt ${attempts} for Room ${i+1}: Proposed Grid R${roomStartRowGrid}-R${roomEndRowGrid}, C${roomStartColGrid}-C${roomEndColGrid} (H${roomHeight}xW${roomWidth})`);
+      let overlaps = false;
+      // Check for collision with existing rooms in the dungeonGrid
+      // Add a 1-cell buffer around existing rooms to prevent rooms from touching (optional)
+      const buffer = 0;
+      for (let r = roomStartRowGrid - buffer; r <= roomEndRowGrid + buffer; r++) {
+        for (let c = roomStartColGrid - buffer; c <= roomEndColGrid + buffer; c++) {
+          // Ensure coordinates are within dungeonGrid bounds before checking
+          if (r >= 0 && r < dungeonRows && c >= 0 && c < dungeonCols && dungeonGrid[r][c] !== CELL_TYPE_EMPTY) {
+
+            overlaps = true;
+            Logger.log(`    Overlap detected in grid at R${r}, C${c}.`);
+            break;
+          }
+        }
+        if (overlaps) break;
+      }
+
+      if (!overlaps) {
+        // Mark cells in dungeonGrid as ROOM and set background
+        for (let r = roomStartRowGrid; r <= roomEndRowGrid; r++) {
+          for (let c = roomStartColGrid; c <= roomEndColGrid; c++) {
+            dungeonGrid[r][c] = CELL_TYPE_ROOM;
+            sheet.getRange(DUNGEON_START_ROW + r, DUNGEON_START_COL + c).setBackground("black");
+          }
+        }
+        const newRoom = { // Store the room object here
+          startRowGrid: roomStartRowGrid,
+          startColGrid: roomStartColGrid,
+          endRowGrid: roomEndRowGrid,
+          endColGrid: roomEndColGrid,
+          width: roomWidth,
+          height: roomHeight
+
+        };
+        rooms.push(newRoom);
+        roomCreated = true;
+        Logger.log(`  Successfully placed Room ${i+1}.`);
+        // --- Place checkbox in the center of the room ---
+        const centerRowGrid = Math.floor((newRoom.startRowGrid + newRoom.endRowGrid) / 2);
+        const centerColGrid = Math.floor((newRoom.startColGrid + newRoom.endColGrid) / 2);
+
+        const sheetCenterRow = DUNGEON_START_ROW + centerRowGrid;
+        const sheetCenterCol = DUNGEON_START_COL + centerColGrid;
+        const centerCell = sheet.getRange(sheetCenterRow, sheetCenterCol);
+        const checkboxRule = SpreadsheetApp.newDataValidation().requireCheckbox().build();
+        centerCell.setDataValidation(checkboxRule);
+        Logger.log(`  Placed checkbox in Room ${i+1} at Sheet R${sheetCenterRow}, C${sheetCenterCol}.`);
+        
+        // --- END Checkbox Placement ---
+      }
+    }
+    if (!roomCreated) {
+      Logger.log(`WARNING: Could not place room ${i+1} after ${MAX_ROOM_ATTEMPTS} attempts.`);
+    }
+  }
+
+  // 2. Connect rooms with corridors
+  if (rooms.length > 1) {
+    Logger.log("Connecting rooms with corridors.");
+    for (let i = 0; i < rooms.length - 1; i++) {
+      const room1 = rooms[i];
+      const room2 = rooms[i + 1];
+
+      const center1RowGrid = Math.floor((room1.startRowGrid + room1.endRowGrid) / 2);
+      const center1ColGrid = Math.floor((room1.startColGrid + room1.endColGrid) / 2);
+      const center2RowGrid = Math.floor((room2.startRowGrid + room2.endRowGrid) / 2);
+      const center2ColGrid = Math.floor((room2.startColGrid + room2.endColGrid) / 2);
+
+      Logger.log(`  Connecting Room ${i} (Center Grid: R${center1RowGrid},C${center1ColGrid}) to Room ${i+1} (Center Grid: R${center2RowGrid},C${center2ColGrid})`);
+      // Horizontal segment
+      const horizCorridorStartColGrid = Math.min(center1ColGrid, center2ColGrid);
+      const horizCorridorEndColGrid = Math.max(center1ColGrid, center2ColGrid);
+      for (let c = horizCorridorStartColGrid; c <= horizCorridorEndColGrid; c++) {
+        // Only mark as corridor and color black if it's not already a room cell AND not a special cell
+        if (dungeonGrid[center1RowGrid][c] !== CELL_TYPE_ROOM && dungeonGrid[center1RowGrid][c] !== CELL_TYPE_LIGHTGREEN_SPECIAL && dungeonGrid[center1RowGrid][c] !== CELL_TYPE_LIGHTRED_SPECIAL) {
+          dungeonGrid[center1RowGrid][c] = CELL_TYPE_CORRIDOR;
+          sheet.getRange(DUNGEON_START_ROW + center1RowGrid, DUNGEON_START_COL + c).setBackground("black");
+        }
+      }
+      Logger.log(`    Horizontal segment: Grid R${center1RowGrid}, C${horizCorridorStartColGrid}-C${horizCorridorEndColGrid}`);
+      // Vertical segment
+      const vertCorridorStartRowGrid = Math.min(center1RowGrid, center2RowGrid);
+      const vertCorridorEndRowGrid = Math.max(center1RowGrid, center2RowGrid);
+      for (let r = vertCorridorStartRowGrid; r <= vertCorridorEndRowGrid; r++) {
+        // Only mark as corridor and color black if it's not already a room cell AND not a special cell
+        if (dungeonGrid[r][center2ColGrid] !== CELL_TYPE_ROOM && dungeonGrid[r][center2ColGrid] !== CELL_TYPE_CORRIDOR && dungeonGrid[r][center2ColGrid] !== CELL_TYPE_LIGHTGREEN_SPECIAL && dungeonGrid[r][center2ColGrid] !== CELL_TYPE_LIGHTRED_SPECIAL) {
+          dungeonGrid[r][center2ColGrid] = CELL_TYPE_CORRIDOR;
+          sheet.getRange(DUNGEON_START_ROW + r, DUNGEON_START_COL + center2ColGrid).setBackground("black");
+        }
+      }
+      Logger.log(`    Vertical segment: Grid R${vertCorridorStartRowGrid}-R${vertCorridorEndRowGrid}, C${center2ColGrid}`);
+    }
+  }
+
+  // 3. Apply borders based on the dungeonGrid
+  Logger.log("Applying borders based on the dungeon grid.");
+  for (let r = 0; r < dungeonRows; r++) {
+    for (let c = 0; c < dungeonCols; c++) {
+      const cellType = dungeonGrid[r][c];
+      // Apply borders if it's a room, corridor, or one of the special cells
+      if (cellType === CELL_TYPE_ROOM || cellType === CELL_TYPE_CORRIDOR || cellType === CELL_TYPE_LIGHTGREEN_SPECIAL || cellType === CELL_TYPE_LIGHTRED_SPECIAL) {
+        const targetCell = sheet.getRange(DUNGEON_START_ROW + r, DUNGEON_START_COL + c);
+        // Determine borders based on neighbors
+        let borderTop = false;
+        let borderBottom = false;
+        let borderLeft = false;
+        let borderRight = false;
+        // Check top neighbor
+        if (r === 0 || (dungeonGrid[r - 1][c] !== CELL_TYPE_ROOM && dungeonGrid[r - 1][c] !== CELL_TYPE_CORRIDOR && dungeonGrid[r - 1][c] !== CELL_TYPE_LIGHTGREEN_SPECIAL && dungeonGrid[r - 1][c] !== CELL_TYPE_LIGHTRED_SPECIAL)) {
+          borderTop = true;
+        }
+        // Check bottom neighbor
+        if (r === dungeonRows - 1 || (dungeonGrid[r + 1][c] !== CELL_TYPE_ROOM && dungeonGrid[r + 1][c] !== CELL_TYPE_CORRIDOR && dungeonGrid[r + 1][c] !== CELL_TYPE_LIGHTGREEN_SPECIAL && dungeonGrid[r + 1][c] !== CELL_TYPE_LIGHTRED_SPECIAL)) {
+          borderBottom = true;
+        }
+        // Check left neighbor
+        if (c === 0 || (dungeonGrid[r][c - 1] !== CELL_TYPE_ROOM && dungeonGrid[r][c - 1] !== CELL_TYPE_CORRIDOR && dungeonGrid[r][c - 1] !== CELL_TYPE_LIGHTGREEN_SPECIAL && dungeonGrid[r][c - 1] !== CELL_TYPE_LIGHTRED_SPECIAL)) {
+          borderLeft = true;
+        }
+        // Check right neighbor
+        if (c === dungeonCols - 1 || (dungeonGrid[r][c + 1] !== CELL_TYPE_ROOM && dungeonGrid[r][c + 1] !== CELL_TYPE_CORRIDOR && dungeonGrid[r][c + 1] !== CELL_TYPE_LIGHTGREEN_SPECIAL && dungeonGrid[r][c + 1] !== CELL_TYPE_LIGHTRED_SPECIAL)) {
+          borderRight = true;
+        }
+
+        // Apply borders to the individual cell
+        targetCell.setBorder(borderTop, borderLeft, borderBottom, borderRight, false, false, "red", SpreadsheetApp.BorderStyle.SOLID);
+      }
+    }
+  }
+
+  // 4. Place light green and light red cells in two "far apart" rooms
+  let lgCellGridRow = -1;
+  let lgCellGridCol = -1;
+
+  if (rooms.length >= 2) {
+    let room1ToColor = null;
+    let room2ToColor = null;
+    const MAX_ROOM_SELECTION_ATTEMPTS = 100;
+
+    // Try to find two rooms that are not adjacent
+    for (let attempts = 0; attempts < MAX_ROOM_SELECTION_ATTEMPTS; attempts++) {
+      const index1 = Math.floor(Math.random() * rooms.length);
+      let index2 = Math.floor(Math.random() * rooms.length);
+
+      // Ensure index2 is different from index1
+      while (index2 === index1) {
+        index2 = Math.floor(Math.random() * rooms.length);
+      }
+
+      const tempRoom1 = rooms[index1];
+      const tempRoom2 = rooms[index2];
+      // Check for adjacency: if their "padded" bounding boxes overlap, they are considered adjacent.
+      // Padding by 1 to include direct touching.
+      const areAdjacent = (
+        tempRoom1.startRowGrid <= tempRoom2.endRowGrid + 1 &&
+        tempRoom1.endRowGrid >= tempRoom2.startRowGrid - 1 &&
+        tempRoom1.startColGrid <= tempRoom2.endColGrid + 1 &&
+        tempRoom1.endColGrid >= tempRoom2.startColGrid - 1
+      );
+      if (!areAdjacent) {
+        room1ToColor = tempRoom1;
+        room2ToColor = tempRoom2;
+        Logger.log(`Selected rooms for special cells: Room 1 (Grid: R${room1ToColor.startRowGrid}-R${room1ToColor.endRowGrid}, C${room1ToColor.startColGrid}-C${room1ToColor.endColGrid}), Room 2 (Grid: R${room2ToColor.startRowGrid}-R${room2ToColor.endRowGrid}, C${room2ToColor.startColGrid}-C${room2ToColor.endColGrid})`);
+        break;
+      }
+    }
+
+    if (room1ToColor && room2ToColor) {
+      // Place light green cell in room1ToColor
+      const targetRowGrid1 = Math.floor(Math.random() * (room1ToColor.endRowGrid - room1ToColor.startRowGrid + 1)) + room1ToColor.startRowGrid;
+      const targetColGrid1 = Math.floor(Math.random() * (room1ToColor.endColGrid - room1ToColor.startColGrid + 1)) + room1ToColor.startColGrid;
+      const sheetRow1 = DUNGEON_START_ROW + targetRowGrid1;
+      const sheetCol1 = DUNGEON_START_COL + targetColGrid1;
+
+      // VERIFICATION STEP: Check if the chosen cell is actually a black cell (ROOM or CORRIDOR) in the dungeonGrid
+      if (dungeonGrid[targetRowGrid1][targetColGrid1] === CELL_TYPE_ROOM || dungeonGrid[targetRowGrid1][targetColGrid1] === CELL_TYPE_CORRIDOR) {
+          sheet.getRange(sheetRow1, sheetCol1).setBackground("lightgreen");
+          dungeonGrid[targetRowGrid1][targetColGrid1] = CELL_TYPE_LIGHTGREEN_SPECIAL; // Mark in grid
+          lgCellGridRow = targetRowGrid1; // Store for 'G' placement
+          lgCellGridCol = targetColGrid1; // Store for 'G' placement
+          Logger.log(`Placed lightgreen cell at Sheet R${sheetRow1}, C${sheetCol1} (Grid R${targetRowGrid1}, C${targetColGrid1}) within a room.`);
+      } else {
+          Logger.log(`WARNING: Attempted to place lightgreen cell at Sheet R${sheetRow1}, C${sheetCol1} (Grid R${targetRowGrid1}, C${targetColGrid1}) but it is not a black room/corridor cell in dungeonGrid (Type: ${dungeonGrid[targetRowGrid1][targetColGrid1]}).`);
+      }
+
+
+      // Place #f4cccc cell in room2ToColor
+      const targetRowGrid2 = Math.floor(Math.random() * (room2ToColor.endRowGrid - room2ToColor.startRowGrid + 1)) + room2ToColor.startRowGrid;
+      const targetColGrid2 = Math.floor(Math.random() * (room2ToColor.endColGrid - room2ToColor.startColGrid + 1)) + room2ToColor.startColGrid;
+      const sheetRow2 = DUNGEON_START_ROW + targetRowGrid2;
+      const sheetCol2 = DUNGEON_START_COL + targetColGrid2;
+
+      // VERIFICATION STEP: Check if the chosen cell is actually a black cell (ROOM or CORRIDOR) in the dungeonGrid
+      if (dungeonGrid[targetRowGrid2][targetColGrid2] === CELL_TYPE_ROOM || dungeonGrid[targetRowGrid2][targetColGrid2] === CELL_TYPE_CORRIDOR) {
+          sheet.getRange(sheetRow2, sheetCol2).setBackground("#f4cccc");
+          dungeonGrid[targetRowGrid2][targetColGrid2] = CELL_TYPE_LIGHTRED_SPECIAL; // Mark in grid
+          Logger.log(`Placed #f4cccc cell at Sheet R${sheetRow2}, C${sheetCol2} (Grid R${targetRowGrid2}, C${targetColGrid2}) within another room.`);
+      } else {
+          Logger.log(`WARNING: Attempted to place #f4cccc cell at Sheet R${sheetRow2}, C${sheetCol2} (Grid R${targetRowGrid2}, C${targetColGrid2}) but it is not a black room/corridor cell in dungeonGrid (Type: ${dungeonGrid[targetRowGrid2][targetColGrid2]}).`);
+      }
+
+      // Force pending spreadsheet changes to be applied
+      SpreadsheetApp.flush();
+    } else {
+      Logger.log("Could not find two sufficiently 'far apart' rooms to place special cells within max attempts. Placing in any two distinct available rooms (if possible).");
+      // Fallback: if not enough far apart rooms found after attempts, just pick the first two distinct rooms
+      if (rooms.length >= 2) {
+        const roomA = rooms[0];
+        const roomB = rooms[1];
+
+        const targetRowGridA = Math.floor(Math.random() * (roomA.endRowGrid - roomA.startRowGrid + 1)) + roomA.startRowGrid;
+        const targetColGridA = Math.floor(Math.random() * (roomA.endColGrid - roomA.startColGrid + 1)) + roomA.startColGrid;
+        const sheetRowA = DUNGEON_START_ROW + targetRowGridA;
+        const sheetColA = DUNGEON_START_COL + targetColGridA;
+
+        if (dungeonGrid[targetRowGridA][targetColGridA] === CELL_TYPE_ROOM || dungeonGrid[targetRowGridA][targetColGridA] === CELL_TYPE_CORRIDOR) {
+            sheet.getRange(sheetRowA, sheetColA).setBackground("lightgreen");
+            dungeonGrid[targetRowGridA][targetColGridA] = CELL_TYPE_LIGHTGREEN_SPECIAL; // Mark in grid
+            lgCellGridRow = targetRowGridA; // Store for 'G' placement
+            lgCellGridCol = targetColGridA; // Store for 'G' placement
+            Logger.log(`Fallback: Placed lightgreen cell at Sheet R${sheetRowA}, C${sheetColA} in the first room.`);
+        } else {
+            Logger.log(`Fallback WARNING: Attempted to place lightgreen cell at Sheet R${sheetRowA}, C${sheetColA} but it is not a black room/corridor cell in dungeonGrid (Type: ${dungeonGrid[targetRowGridA][targetColGridA]}).`);
+        }
+
+
+        const targetRowGridB = Math.floor(Math.random() * (roomB.endRowGrid - roomB.startRowGrid + 1)) + roomB.startRowGrid;
+        const targetColGridB = Math.floor(Math.random() * (roomB.endColGrid - roomB.startColGrid + 1)) + roomB.startColGrid;
+        const sheetRowB = DUNGEON_START_ROW + targetRowGridB;
+        const sheetColB = DUNGEON_START_COL + targetColGridB;
+
+        if (dungeonGrid[targetRowGridB][targetColGridB] === CELL_TYPE_ROOM || dungeonGrid[targetRowGridB][targetColGridB] === CELL_TYPE_CORRIDOR) {
+            sheet.getRange(sheetRowB, sheetColB).setBackground("#f4cccc");
+            dungeonGrid[targetRowGridB][targetColGridB] = CELL_TYPE_LIGHTRED_SPECIAL; // Mark in grid
+            Logger.log(`Fallback: Placed #f4cccc cell at Sheet R${sheetRowB}, C${sheetColB} in the second room.`);
+        } else {
+            Logger.log(`Fallback WARNING: Attempted to place #f4cccc cell at Sheet R${sheetRowB}, C${sheetColB} but it is not a black room/corridor cell in dungeonGrid (Type: ${dungeonGrid[targetRowGridB][targetColGridB]}).`);
+        }
+
+        SpreadsheetApp.flush();
+      } else {
+        Logger.log("Not enough rooms generated to place special cells at all.");
+      }
+    }
+  } else {
+    Logger.log("Not enough rooms generated to place special cells.");
+  }
+
+// 5. Place 'G' adjacent to light green cell
+  if (lgCellGridRow !== -1 && lgCellGridCol !== -1) {
+    Logger.log("Attempting to place '𝕲' adjacent to light green cell.");
+    const adjacentOffsets = [
+      [0, 1], [0, -1], [1, 0], [-1, 0] // right, left, down, up
+    ];
+    // Shuffle the offsets to randomize placement priority
+    for (let i = adjacentOffsets.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [adjacentOffsets[i], adjacentOffsets[j]] = [adjacentOffsets[j], adjacentOffsets[i]];
+    }
+
+    let gPlaced = false;
+    let gRow = -1;
+    let gCol = -1;
+
+    for (const offset of adjacentOffsets) {
+      const adjRow = lgCellGridRow + offset[0];
+      const adjCol = lgCellGridCol + offset[1];
+
+      // Check if adjacent cell is within dungeon bounds and is a black path cell
+      if (
+        adjRow >= 0 && adjRow < dungeonRows &&
+        adjCol >= 0 && adjCol < dungeonCols &&
+        (dungeonGrid[adjRow][adjCol] === CELL_TYPE_ROOM || dungeonGrid[adjRow][adjCol] === CELL_TYPE_CORRIDOR)
+      ) {
+        const gCellRange = sheet.getRange(DUNGEON_START_ROW + adjRow, DUNGEON_START_COL + adjCol);
+        gCellRange.setValue('𝕲');
+        // Mark 'G' cell as revealed room type (or just room, as it's now revealed)
+        dungeonGrid[adjRow][adjCol] = CELL_TYPE_ROOM;
+        gRow = adjRow;
+        gCol = adjCol;
+        gPlaced = true;
+        Logger.log(`Placed '𝕲' at Sheet R${DUNGEON_START_ROW + gRow}, C${DUNGEON_START_COL + gCol} (Grid R${gRow}, C${gCol}).`);
+        break; // Stop after finding the first suitable adjacent cell
+      }
+    }
+
+    if (!gPlaced) {
+      Logger.log("Could not find a suitable black cell adjacent to the light green cell to place '𝕲'.");
+    }
+  } else {
+    Logger.log("Light green cell not found, skipping '𝕲' placement.");
+  }
+
+  Logger.log("Dungeon generation complete.");
+
+  try {
+    let dungeonStateSheet = ss.getSheetByName(HIDDEN_SHEET_NAME);
+    if (!dungeonStateSheet) {
+      dungeonStateSheet = ss.insertSheet(HIDDEN_SHEET_NAME);
+      dungeonStateSheet.hideSheet();
+      Logger.log(`Created hidden sheet: ${HIDDEN_SHEET_NAME}`);
+    }
+
+    // Clear previous state data in the hidden sheet
+    dungeonStateSheet.clearContents();
+    Logger.log(`Cleared contents of hidden sheet: ${HIDDEN_SHEET_NAME}`);
+
+    // Store the rooms array as a JSON string in A1
+    // The 'rooms' array contains objects with properties like startRowGrid, startColGrid, etc.
+    dungeonStateSheet.getRange(DUNGEON_STATE_ROOMS_CELL).setValue(JSON.stringify(rooms));
+    Logger.log(`Rooms data saved to ${DUNGEON_STATE_ROOMS_CELL} in hidden sheet.`);
+
+    // Store the dungeonGrid (2D array of CELL_TYPE numbers) starting from A2
+    // The size of dungeonGrid is dungeonRows x dungeonCols
+    const gridRange = dungeonStateSheet.getRange(
+      DUNGEON_STATE_GRID_START_ROW, // Start row for grid data (e.g., 2 for A2)
+      DUNGEON_STATE_GRID_START_COL, // Start column for grid data (e.g., 1 for A)
+      DUNGEON_GRID_ROWS,
+      DUNGEON_GRID_COLS
+    );
+    gridRange.setValues(dungeonGrid);
+    Logger.log(`Dungeon grid data (${DUNGEON_GRID_ROWS}x${DUNGEON_GRID_COLS}) saved starting from A${DUNGEON_STATE_GRID_START_ROW} in hidden sheet.`);
+  } catch (e) {
+    Logger.log(`Error saving dungeon state to hidden sheet: ${e.message}`);
+  }
+revealVisionField();
+}

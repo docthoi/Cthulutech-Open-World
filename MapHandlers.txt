@@ -1,0 +1,119 @@
+function handleMapCheckbox(e) {
+  const sheet = e.source.getActiveSheet();
+  const range = e.range;
+  const col = range.getColumn();
+  const row = range.getRow();
+
+  // Only respond to row 9 checkboxes
+  if (row !== 9) return;
+
+  const configs = {
+    17: { // Q
+      outputRange: "Q12:Q19",
+      sizePrefix: "Small",
+      scaleFilter: "vitality"
+    },
+    19: { // S
+      outputRange: "S12:S19",
+      sizePrefix: "Medium",
+      scaleFilter: "vitality"
+    },
+    21: { // U
+      outputRange: "U12:U19",
+      sizePrefix: "Large",
+      scaleFilter: "vitality"
+    },
+    23: { // W
+      outputRange: "W12:W19",
+      sizePrefix: null, // No size filter for this one
+      scaleFilter: "integrity"
+    },
+  };
+
+  const config = configs[col];
+  
+  if (!config) return; // Not one of our checkboxes
+
+  // Only act when checkbox is checked
+  if (e.value !== "TRUE") {
+    sheet.getRange(config.outputRange).clearContent();
+    return;
+  }
+
+  const bestiary = SpreadsheetApp.getActive().getSheetByName("Bestiary");
+  
+  // Get both regular data and rich text data
+  const data = bestiary.getDataRange().getValues();
+  const richTextData = bestiary.getDataRange().getRichTextValues();
+
+  const headers = data[0];
+  const nameIndex = headers.indexOf("Name");
+  const sizeIndex = headers.findIndex(h => h.toLowerCase().includes("size"));
+  const scaleIndex = headers.indexOf("Scale");
+  
+  // Add debugging logs
+  Logger.log(`Column ${col} clicked, looking for size: ${config.sizePrefix || 'any'}, scale: ${config.scaleFilter}`);
+  Logger.log(`Name column index: ${nameIndex}`);
+  Logger.log(`Size column index: ${sizeIndex}`);
+  Logger.log(`Scale column index: ${scaleIndex}`);
+  
+  // Find matching creature indices (not the data itself)
+  const matchingIndices = [];
+  
+  for (let i = 1; i < data.length; i++) { // Start from 1 to skip headers
+    const row = data[i];
+    const sizeValue = row[sizeIndex]?.toString().toLowerCase();
+    const scaleValue = row[scaleIndex]?.toString().toLowerCase();
+    
+    // Check size match (if size filter is specified)
+    const sizeMatches = config.sizePrefix ? 
+      (sizeValue && sizeValue.includes(config.sizePrefix.toLowerCase())) : 
+      true; // No size filter means all sizes match
+    
+    // Check scale match
+    const scaleMatches = scaleValue && scaleValue.includes(config.scaleFilter.toLowerCase());
+    
+    if (sizeMatches && scaleMatches) {
+      matchingIndices.push(i);
+      Logger.log(`Found match: ${row[nameIndex]} - Size: ${row[sizeIndex]}, Scale: ${row[scaleIndex]}`);
+    }
+  }
+
+  Logger.log(`Found ${matchingIndices.length} matching creatures for ${config.sizePrefix || 'any size'} with ${config.scaleFilter} scale`);
+  
+  if (matchingIndices.length === 0) {
+    Logger.log(`No matches found for ${config.sizePrefix || 'any size'} with ${config.scaleFilter} scale.`);
+    // Create array of 8 empty strings
+    const emptyData = Array(8).fill().map(() => [""]);
+    sheet.getRange(config.outputRange).setValues(emptyData);
+    return;
+  }
+
+  // Shuffle the indices
+  shuffleArray(matchingIndices);
+  
+  // Take up to 8 matches and get their rich text values
+  const outputData = [];
+  for (let i = 0; i < 8; i++) {
+    if (i < matchingIndices.length) {
+      const rowIndex = matchingIndices[i];
+      const richTextValue = richTextData[rowIndex][nameIndex];
+      outputData.push([richTextValue]);
+      Logger.log(`Selected: ${data[rowIndex][nameIndex]}`);
+    } else {
+      // Create empty rich text value for padding
+      outputData.push([SpreadsheetApp.newRichTextValue().setText("").build()]);
+    }
+  }
+
+  // Set the rich text values to preserve hyperlinks
+  sheet.getRange(config.outputRange).setRichTextValues(outputData);
+}
+
+// Utility: In-place shuffle
+function shuffleArray(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+}

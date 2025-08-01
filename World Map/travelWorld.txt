@@ -1,0 +1,360 @@
+/**
+ * @file travelWorld.gs
+ * @description Contains the core logic for character movement and sheet interaction.
+ */
+
+const SHEET_NAME = "World Map";
+const CHARACTER = "𝕲"; // The character to control
+const NPC_SPRITES = ['𐦂', '𖨆', '𐀪', '𖠋'];
+
+/**
+ * Displays the custom HTML dialog for directional control.
+ * This function is called by `openDirectionalControlDialog` in `main.gs`.
+ */
+function showDirectionalControlDialog() {
+  const htmlOutput = HtmlService.createHtmlOutputFromFile('DirectionalControl')
+      .setWidth(250) // Width of the sidebar (can be adjusted)
+      .setSandboxMode(HtmlService.SandboxMode.IFRAME);
+  // Recommended sandbox mode for security
+
+  SpreadsheetApp.getUi().showSidebar(htmlOutput); // This shows a non-blocking sidebar
+}
+
+/**
+ * Finds the current cell containing the character '𝕲' on the specified sheet.
+ * If the character is not found, it initializes it at A1.
+ * @returns {Object} An object containing the row and column of the character.
+ */
+function findCharacterPosition() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = spreadsheet.getSheetByName(SHEET_NAME);
+  if (!sheet) {
+    SpreadsheetApp.getUi().alert('Error', `Sheet "${SHEET_NAME}" not found. Please ensure the sheet exists.`, SpreadsheetApp.getUi().ButtonSet.OK);
+    return null;
+  }
+
+  const range = sheet.getDataRange();
+  const values = range.getValues();
+  for (let r = 0; r < values.length; r++) {
+    for (let c = 0; c < values[r].length; c++) {
+      if (values[r][c] === CHARACTER) {
+        // Return 1-based index for row and column
+        return { row: r + 1, col: c + 1 };
+      }
+    }
+  }
+
+  // If character not found, initialize it at A1
+  const initialRow = 1;
+  const initialCol = 1;
+  sheet.getRange(initialRow, initialCol).setValue(CHARACTER);
+  SpreadsheetApp.getUi().alert('Character Initialized', `"${CHARACTER}" was not found and has been placed at A1.`, SpreadsheetApp.getUi().ButtonSet.OK);
+  return { row: initialRow, col: initialCol };
+}
+
+/**
+ * Moves the character '𝕲' based on the given direction.
+ * Handles clearing the old cell and setting the new one.
+ * If the target cell contains an NPC, it triggers an NPC interaction.
+ * @param {string} direction The direction to move (e.g., "N", "SE", "W").
+ * @returns {Object} An object indicating if an NPC was encountered and its data.
+ */
+function moveCharacter(direction) {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = spreadsheet.getSheetByName(SHEET_NAME);
+
+  if (!sheet) {
+    SpreadsheetApp.getUi().alert('Error', `Sheet "${SHEET_NAME}" not found. Please ensure the sheet exists.`, SpreadsheetApp.getUi().ButtonSet.OK);
+    return { isNPC: false }; // Return a default response
+  }
+
+  const currentPos = findCharacterPosition();
+  if (!currentPos) {
+    return { isNPC: false };
+  }
+
+  const currentRow = currentPos.row;
+  const currentCol = currentPos.col;
+
+  let newRow = currentRow;
+  let newCol = currentCol;
+
+  // Determine new coordinates based on direction
+  switch (direction) {
+    case "N":
+      newRow--;
+      break;
+    case "S":
+      newRow++;
+      break;
+    case "E":
+      newCol++;
+      break;
+    case "W":
+      newCol--;
+      break;
+    case "NE":
+      newRow--;
+      newCol++;
+      break;
+    case "NW":
+      newRow--;
+      newCol--;
+      break;
+    case "SE":
+      newRow++;
+      newCol++;
+      break;
+    case "SW":
+      newRow++;
+      newCol--;
+      break;
+    default:
+      console.warn("Invalid direction provided:", direction);
+      return { isNPC: false };
+  }
+
+  // Get sheet dimensions to check boundaries
+  const maxRows = sheet.getMaxRows();
+  const maxCols = sheet.getMaxColumns();
+
+  // Check for valid boundaries
+  if (newRow < 1 || newRow > maxRows || newCol < 1 || newCol > maxCols) {
+    // Cannot move if out of bounds
+    return { isNPC: false };
+  }
+
+  // Check the content of the target cell BEFORE moving
+  const targetCellValue = sheet.getRange(newRow, newCol).getValue();
+
+  if (NPC_SPRITES.includes(targetCellValue)) {
+    // If the target cell contains an NPC, trigger NPC interaction
+    console.log(`Encountered NPC at R${newRow}C${newCol}: ${targetCellValue}`);
+    // Call the new function to get/generate NPC data
+    const npcData = getNPCDataForDisplay(newRow, newCol, targetCellValue);
+    // Return the NPC data to the client to display the modal
+    return { isNPC: true, npcData: npcData };
+  } else {
+    // If no NPC, proceed with normal character movement
+    sheet.getRange(currentRow, currentCol).clearContent();
+    sheet.getRange(newRow, newCol).setValue(CHARACTER);
+
+    // Ensure overworldExploration.gs is in the same project and `scanAndGenerateTown` is a top-level function.
+    scanAndGenerateTown();
+    // Call the function to trigger the N11 time tracker logic
+    triggerN11TimeTracker();
+
+    return { isNPC: false }; // Indicate no NPC was encountered
+  }
+}
+
+/**
+ * Reads the position of the '➤' arrow from the time tracker table
+ * on "Map" or "Map SFW" sheet and returns the corresponding time of day emoji.
+ *
+ * This function is called by the client-side JavaScript in DirectionalControl.html
+ * to update the time display.
+ * @returns {string} The emoji representing the current time of day (☀️, 🏙️, 🌇, 🌙).
+ */
+function getTimeOfDayEmoji() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = spreadsheet.getSheetByName("Map");
+  if (!sheet) {
+    sheet = spreadsheet.getSheetByName("Map SFW");
+  }
+
+  if (!sheet) {
+    console.warn("Time tracker sheet ('Map' or 'Map SFW') not found.");
+    return "❓"; // Return a question mark emoji if sheet is not found
+  }
+
+  const arrowRange = sheet.getRange("M13:M21");
+  const arrowValues = arrowRange.getValues();
+
+  let currentArrowRow = -1;
+  // Find the current position of the '➤' arrow (0-indexed within the M13:M21 range)
+  for (let i = 0; i < arrowValues.length; i++) {
+    if (arrowValues[i][0] === "➤") {
+      currentArrowRow = i;
+      break;
+    }
+  }
+
+  // Map arrow position to emoji based on the time.txt logic
+  if (currentArrowRow >= 0 && currentArrowRow <= 1) { // M13:M14 (d10 segment)
+    return "☀️"; // Sun for morning/day
+  } else if (currentArrowRow >= 2 && currentArrowRow <= 3) { // M15:M16 (d8 segment)
+    return "🏙️"; // Cityscape for afternoon/early evening
+  } else if (currentArrowRow >= 4 && currentArrowRow <= 5) { // M17:M18 (d6 segment)
+    return "🌇"; // Sunset for late evening
+  } else if (currentArrowRow >= 6 && currentArrowRow <= 8) { // M19:M21 (d4 segment)
+    return "🌙"; // Moon for night
+  } else {
+    console.warn("Time tracker arrow not found or in an unexpected position.");
+    return "❓"; // Unknown position
+  }
+}
+
+/**
+ * Triggers the time tracking logic associated with the N11 checkbox on "Map" and "Map SFW" sheets.
+ * This function directly calls the 'handleTimeTracker' function, mimicking the onEdit behavior.
+ */
+function triggerN11TimeTracker() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetsToCheck = ["Map", "Map SFW"]; // Specify the sheets to check
+
+  sheetsToCheck.forEach(sheetName => {
+    const sheet = spreadsheet.getSheetByName(sheetName);
+    if (sheet) {
+      try {
+        const checkboxCell = sheet.getRange("N11");
+        const dataValidation = checkboxCell.getDataValidation();
+
+        if (dataValidation && dataValidation.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.CHECKBOX) {
+          // Create a mock event object for handleTimeTracker, similar to what onEdit would provide.
+          const mockEvent = {
+            range: checkboxCell,
+            value: true, // Simulate the value being TRUE
+            source: spreadsheet,
+            // Add other properties if handleTimeTracker relies on them, e.g., user, authMode etc.
+          };
+
+          if (typeof handleTimeTracker === 'function') {
+            handleTimeTracker(mockEvent); // Directly call the function
+            console.log(`Triggered handleTimeTracker via N11 on sheet '${sheet.getName()}'.`);
+          } else {
+            console.warn(`handleTimeTracker function not found. N11 'click' simulated on sheet '${sheet.getName()}' but no function to call.`);
+          }
+
+        } else {
+          console.warn(`Cell N11 on sheet '${sheet.getName()}' is not a checkbox or has no data validation.`);
+        }
+      } catch (e) {
+        console.error(`Error triggering N11 logic on sheet '${sheet.getName()}': ${e.message}`);
+      }
+    } else {
+      console.warn(`Sheet '${sheetName}' not found.`);
+    }
+  });
+}
+
+function handleTimeTracker(e) {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  // Define the sheets where the time tracker exists and should be updated
+  const sheetsToUpdate = ["Map", "Map SFW"];
+
+  // Get the sheet to read the initial arrow position from (e.g., "Map")
+  // This ensures the dice roll logic is always based on a valid time tracker sheet.
+  let referenceSheet = spreadsheet.getSheetByName("Map");
+  if (!referenceSheet) {
+    referenceSheet = spreadsheet.getSheetByName("Map SFW");
+  }
+
+  if (!referenceSheet) {
+    Logger.log(`handleTimeTracker: Neither 'Map' nor 'Map SFW' sheet found. Skipping time tracker logic.`);
+    return;
+  }
+
+  let currentArrowRow = -1;
+  const arrowRangeValues = referenceSheet.getRange("M13:M21").getValues();
+
+  // Find the current position of the '➤' arrow on the reference sheet
+  for (let i = 0; i < arrowRangeValues.length; i++) {
+    if (arrowRangeValues[i][0] === "➤") {
+      currentArrowRow = i; // i is the 0-indexed row within the M13:M21 range
+      break;
+    }
+  }
+
+  if (currentArrowRow === -1) {
+    Logger.log(`handleTimeTracker: No '➤' arrow found in M13:M21 on reference sheet: ${referenceSheet.getName()}.`);
+    return; // Exit if no arrow is found
+  }
+
+  let dieType = 0;
+  let rollResult = 0;
+  let nextArrowRow = -1;
+
+  // Determine the die type based on the arrow's current position and roll
+  if (currentArrowRow >= 0 && currentArrowRow <= 1) { // M13:M14 corresponds to N13:N14 (d10)
+    dieType = 10;
+    rollResult = Math.floor(Math.random() * dieType) + 1;
+    if (rollResult === 1) {
+      nextArrowRow = 2; // Move to M15 (start of d8 segment)
+    } else {
+      nextArrowRow = currentArrowRow; // Stay in current segment
+    }
+  } else if (currentArrowRow >= 2 && currentArrowRow <= 3) { // M15:M16 corresponds to N15:N16 (d8)
+    dieType = 8;
+    rollResult = Math.floor(Math.random() * dieType) + 1;
+    if (rollResult === 1) {
+      nextArrowRow = 4; // Move to M17 (start of d6 segment)
+    } else {
+      nextArrowRow = currentArrowRow; // Stay in current segment
+    }
+  } else if (currentArrowRow >= 4 && currentArrowRow <= 5) { // M17:M18 corresponds to N17:N18 (d6)
+    dieType = 6;
+    rollResult = Math.floor(Math.random() * dieType) + 1;
+    if (rollResult === 1) {
+      nextArrowRow = 6; // Move to M19 (start of d4 segment)
+    } else {
+      nextArrowRow = currentArrowRow; // Stay in current segment
+    }
+  } else if (currentArrowRow >= 6 && currentArrowRow <= 8) { // M19:M21 corresponds to N19:N21 (d4)
+    dieType = 4;
+    rollResult = Math.floor(Math.random() * dieType) + 1;
+    if (rollResult === 1) {
+      nextArrowRow = 0; // Loop back to M13 (start of d10 segment)
+    } else {
+      nextArrowRow = currentArrowRow; // Stay in current segment
+    }
+  } else {
+    Logger.log(`handleTimeTracker: Unexpected arrow position on ${referenceSheet.getName()}: ${currentArrowRow}`);
+    return;
+  }
+
+  // Apply the determined state to all target sheets
+  sheetsToUpdate.forEach(sheetName => {
+    const sheet = spreadsheet.getSheetByName(sheetName); // Get sheet by name, not from e.source
+    if (!sheet) {
+      Logger.log(`handleTimeTracker: Sheet not found: ${sheetName}. Skipping update.`);
+      return;
+    }
+
+    // Clear previous roll results in N13, N15, N17, N19 before setting new ones
+    sheet.getRange("N13").clearContent();
+    sheet.getRange("N15").clearContent();
+    sheet.getRange("N17").clearContent();
+    sheet.getRange("N19").clearContent();
+
+    // Display roll result in the correct cell on the current sheet
+    if (dieType === 10) {
+      sheet.getRange("N13").setValue(`d${dieType} (${rollResult})`);
+    } else if (dieType === 8) {
+      sheet.getRange("N15").setValue(`d${dieType} (${rollResult})`);
+    } else if (dieType === 6) {
+      sheet.getRange("N17").setValue(`d${dieType} (${rollResult})`);
+    } else if (dieType === 4) {
+      sheet.getRange("N19").setValue(`d${dieType} (${rollResult})`);
+    }
+
+    // Clear all existing arrows on the current sheet
+    sheet.getRange("M13:M21").clearContent();
+    // Place the arrow at the new position on the current sheet
+    sheet.getRange(13 + nextArrowRow, 13).setValue("➤"); // 13 is the starting row for M13
+
+    Logger.log(`Time Tracker (${sheet.getName()}): Arrow moved from M${13 + currentArrowRow} to M${13 + nextArrowRow}. Rolled d${dieType} got ${rollResult}.`);
+  });
+
+  // Ensure all changes are written to the spreadsheet immediately
+  SpreadsheetApp.flush(); // Added flush here
+
+  // Call moveMonsters function (only once after all updates)
+  if (typeof moveMonsters === 'function') {
+    moveMonsters();
+    Logger.log("moveMonsters function called by handleTimeTracker.");
+  } else {
+    Logger.log("moveMonsters function not found. Monster movement skipped.");
+  }
+}
+

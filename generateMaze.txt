@@ -1,0 +1,462 @@
+/**
+ * @OnlyCurrentDoc
+ * This script generates a dungeon-like layout within the range E2:N10
+ * on the active Google Sheet. It creates 5 distinct, randomly-sized rooms
+ * with dashed borders, and connects them with 1-cell wide corridors.
+ * It also places a start (#f4cccc) and finish (#b7e1cd) point within two different rooms.
+ * Additionally, it imparts monster sprites into the rooms:
+ * - On the 'Map' sheet, it will now use text sprites (from Q10, S10, U10, W10).
+ * - On the 'Map SFW' sheet, it also uses text sprites (from Q10, S10, U10, W10).
+ *
+ * The placed monster sprites (image or text) will show the monster's name
+ * as a tooltip when hovered over, and if the source monster entry has a hyperlink,
+ * that original hyperlink will be assigned to the sprite cell on the map.
+ *
+ * Monster selection from tables (Q12:W19) is conditional:
+ * - If the cell next to '➤' in M13:N21 has a white or light red 2 background,
+ * a monster is picked from the first 4 rows (Q12:Q15, S12:S15, etc.).
+ * - If the cell next to '➤' in M13:N21 has a black background,
+ * a monster is picked from the last 4 rows (Q16:Q19, S16:S19, etc.).
+ *
+ * This version also initializes a hidden sheet '_MonsterPositions_'
+ * to store monster state for future movement functionality, including the
+ * original source cell of the sprite (image or text).
+ *
+ * To use this script:
+ * 1. Open your Google Sheet.
+ * 2. Go to 'Extensions' -> 'Apps Script'. This will open a new browser tab with the script editor.
+ * 3. In the script editor, ensure this code is in a file (e.g., `generateMaze.gs`)
+ * and your main `onEdit` function is in another file (e.g., `main.gs`).
+ * 4. Save the script by clicking the floppy disk icon or going to 'File' -> 'Save project'.
+ * 5. Your `main.gs` file's `onEdit` function should already have the logic
+ * to call `generateMaze()` when the checkbox in B2 of "Map" or "Map SFW" sheets is checked.
+ * (This was provided in the "Corrected main.gs with B2 Checkbox Trigger" Canvas.)
+ * 6. Now, when you check the checkbox in B2 on the "Map" or "Map SFW" sheet,
+ * the dungeon will be generated in E2:N10, and monsters will be placed.
+ * The first time you run it, you may need to authorize the script (follow the prompts).
+ *
+ * IMPORTANT: For both 'Map' and 'Map SFW' sheets, the cells Q10, S10, U10, W10
+ * should contain the *text characters* you want to use as sprites (e.g., "S", "M", "L", "I").
+ * The script will read these text values from there.
+ */
+function generateMaze() {
+  Logger.log("generateMaze function (dungeon mode with corridors and monsters) started.");
+
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = spreadsheet.getActiveSheet(); // The active Map/Map SFW sheet
+  const currentSheetName = sheet.getName();
+
+  // --- Store the name of the active sheet for moveMonsters ---
+  PropertiesService.getScriptProperties().setProperty('lastActiveMapSheet', currentSheetName);
+  Logger.log(`Stored active sheet name: '${currentSheetName}' for monster movement.`);
+
+  // --- Configuration ---
+  const mazeStartRow = 2; // Row index for E2
+  const mazeStartCol = 5; // Column index for E (5th column)
+  const mazeEndRow = 10;  // Row index for N10
+  const mazeEndCol = 14;  // Column index for N (14th column)
+  const numRows = mazeEndRow - mazeStartRow + 1; // 9 rows (2 to 10)
+  const numCols = mazeEndCol - mazeStartCol + 1; // 10 columns (5 to 14)
+
+  const dungeonRange = sheet.getRange(mazeStartRow, mazeStartCol, numRows, numCols);
+
+  // --- Monster Positions Sheet Setup ---
+  // Ensure the hidden sheet for monster positions exists
+  let monsterPositionsSheet = spreadsheet.getSheetByName('_MonsterPositions_');
+  if (!monsterPositionsSheet) {
+    monsterPositionsSheet = spreadsheet.insertSheet('_MonsterPositions_');
+    monsterPositionsSheet.hideSheet(); // Hide it by default
+    // Set headers for the monster positions sheet
+    monsterPositionsSheet.getRange('A1:F1').setValues([ // Added 'OriginalSpriteSourceCell'
+      ['MonsterName', 'Row', 'Col', 'SpriteText', 'Hyperlink', 'OriginalSpriteSourceCell']
+    ]).setFontWeight('bold');
+  } else {
+    // Clear previous monster data from the positions sheet
+    monsterPositionsSheet.clearContents();
+    monsterPositionsSheet.getRange('A1:F1').setValues([ // Added 'OriginalSpriteSourceCell'
+      ['MonsterName', 'Row', 'Col', 'SpriteText', 'Hyperlink', 'OriginalSpriteSourceCell']
+    ]).setFontWeight('bold');
+  }
+
+  // --- Preparation: Clear existing formatting from the dungeon area ---
+  dungeonRange.setBackground(null);
+  dungeonRange.setBorder(false, false, false, false, false, false);
+  dungeonRange.clearContent();
+  dungeonRange.clearNote();
+
+  // --- Add a solid outer border to the entire dungeon area (E2:N10) ---
+  dungeonRange.setBorder(true, true, true, true, false, false, 'black', SpreadsheetApp.BorderStyle.SOLID);
+
+  // --- Internal Grid for Room Tracking ---
+  // Initialize grid with 'wall' (or #434343 background)
+  const grid = Array(numRows).fill(null).map(() => Array(numCols).fill('wall'));
+
+  const rooms = [];
+  const MAX_ROOMS = 5;
+  const MAX_ATTEMPTS_PER_ROOM = 50;
+
+  // --- Room Generation Logic ---
+  for (let i = 0; i < MAX_ROOMS; i++) {
+    let roomPlaced = false;
+    let attempts = 0;
+
+    while (!roomPlaced && attempts < MAX_ATTEMPTS_PER_ROOM) {
+      attempts++;
+
+      const minRoomDim = 2;
+      const maxRoomWidth = Math.max(minRoomDim, Math.floor(numCols / 2));
+      const maxRoomHeight = Math.max(minRoomDim, Math.floor(numRows / 2));
+
+      const roomWidth = Math.max(minRoomDim, Math.floor(Math.random() * (maxRoomWidth - minRoomDim + 1)) + minRoomDim);
+      const roomHeight = Math.max(minRoomDim, Math.floor(Math.random() * (maxRoomHeight - minRoomDim + 1)) + minRoomDim);
+
+      const roomRow = Math.floor(Math.random() * (numRows - roomHeight + 1));
+      const roomCol = Math.floor(Math.random() * (numCols - roomWidth + 1));
+
+      let overlaps = false;
+      if (roomRow < 0 || roomRow + roomHeight > numRows || roomCol < 0 || roomCol + roomWidth > numCols) {
+        overlaps = true;
+      } else {
+        const buffer = 1; // Buffer for room separation
+        for (let r = roomRow - buffer; r < roomRow + roomHeight + buffer; r++) {
+          for (let c = roomCol - buffer; c < roomCol + roomWidth + buffer; c++) {
+            if (r >= 0 && r < numRows && c >= 0 && c < numCols && grid[r][c] === 'room') {
+              overlaps = true;
+              break;
+            }
+          }
+          if (overlaps) break;
+        }
+      }
+
+      if (!overlaps) {
+        for (let r = roomRow; r < roomRow + roomHeight; r++) {
+          for (let c = roomCol; c < roomCol + roomWidth; c++) {
+            grid[r][c] = 'room';
+          }
+        }
+        rooms.push({ row: roomRow, col: roomCol, width: roomWidth, height: roomHeight });
+        roomPlaced = true;
+        Logger.log(`Placed Room ${i + 1}: [R:${roomRow}, C:${roomCol}] W:${roomWidth}, H:${roomHeight}`);
+      }
+    }
+    if (!roomPlaced) {
+      Logger.log(`Could not place Room ${i + 1} after ${MAX_ATTEMPTS_PER_ROOM} attempts. Skipping.`);
+    }
+  }
+
+  // --- Corridor Generation Logic ---
+  if (rooms.length > 1) {
+    for (let i = 0; i < rooms.length - 1; i++) {
+      const roomA = rooms[i];
+      const roomB = rooms[i + 1];
+
+      const pA_r = Math.floor(roomA.row + roomA.height / 2);
+      const pA_c = Math.floor(roomA.col + roomA.width / 2);
+      const pB_r = Math.floor(roomB.row + roomB.height / 2);
+      const pB_c = Math.floor(roomB.col + roomB.width / 2);
+
+      const minC = Math.min(pA_c, pB_c);
+      const maxC = Math.max(pA_c, pB_c);
+      for (let c = minC; c <= maxC; c++) {
+        if (pA_r >= 0 && pA_r < numRows && c >= 0 && c < numCols) {
+          grid[pA_r][c] = 'room';
+        }
+      }
+
+      const minR = Math.min(pA_r, pB_r);
+      const maxR = Math.max(pA_r, pB_r);
+      for (let r = minR; r <= maxR; r++) {
+        if (r >= 0 && r < numRows && pB_c >= 0 && pB_c < numCols) {
+          grid[r][pB_c] = 'room';
+        }
+      }
+      Logger.log(`Connected Room ${i + 1} to Room ${i + 2}`);
+    }
+  }
+
+  // --- Apply Dungeon Elements to Google Sheet Cells ---
+  const dashedBorderStyle = SpreadsheetApp.BorderStyle.DASHED;
+  const borderColor = 'black';
+
+  for (let r = 0; r < numRows; r++) {
+    for (let c = 0; c < numCols; c++) {
+      const spreadsheetCell = sheet.getRange(mazeStartRow + r, mazeStartCol + c);
+
+      if (grid[r][c] === 'room') {
+        spreadsheetCell.setBackground('white');
+
+        const hasTopWall = r === 0 || grid[r - 1][c] === 'wall';
+        const hasLeftWall = c === 0 || grid[r][c - 1] === 'wall';
+        const hasBottomWall = r === numRows - 1 || grid[r + 1][c] === 'wall';
+        const hasRightWall = c === numCols - 1 || grid[r][c + 1] === 'wall';
+
+        spreadsheetCell.setBorder(
+          hasTopWall,
+          hasLeftWall,
+          hasBottomWall,
+          hasRightWall,
+          false,
+          false,
+          borderColor,
+          dashedBorderStyle
+        );
+      } else {
+        spreadsheetCell.setBackground('#434343');
+      }
+    }
+  }
+
+  // --- Set Random Start and Finish Points ---
+  let startCellRelativeRow, startCellRelativeCol;
+  let finishCellRelativeRow, finishCellRelativeCol;
+
+  if (rooms.length >= 2) {
+    let startRoomIndex, finishRoomIndex;
+    do {
+      startRoomIndex = Math.floor(Math.random() * rooms.length);
+      finishRoomIndex = Math.floor(Math.random() * rooms.length);
+    } while (startRoomIndex === finishRoomIndex);
+
+    const startRoom = rooms[startRoomIndex];
+    const finishRoom = rooms[finishRoomIndex];
+
+    startCellRelativeRow = startRoom.row + Math.floor(Math.random() * startRoom.height);
+    startCellRelativeCol = startRoom.col + Math.floor(Math.random() * startRoom.width);
+    sheet.getRange(mazeStartRow + startCellRelativeRow, mazeStartCol + startCellRelativeCol).setBackground('#f4cccc'); // Spawn color
+    Logger.log(`Start point: [R:${startCellRelativeRow}, C:${startCellRelativeCol}]`);
+
+    finishCellRelativeRow = finishRoom.row + Math.floor(Math.random() * finishRoom.height);
+    finishCellRelativeCol = finishRoom.col + Math.floor(Math.random() * finishRoom.width);
+    sheet.getRange(mazeStartRow + finishCellRelativeRow, mazeStartCol + finishCellRelativeCol).setBackground('#b7e1cd'); // Exit color
+    Logger.log(`Finish point: [R:${finishCellRelativeRow}, C:${finishCellRelativeCol}]`);
+  } else if (rooms.length === 1) {
+    const singleRoom = rooms[0];
+    startCellRelativeRow = singleRoom.row + Math.floor(Math.random() * singleRoom.height);
+    startCellRelativeCol = singleRoom.col + Math.floor(Math.random() * singleRoom.width);
+    sheet.getRange(mazeStartRow + startCellRelativeRow, mazeStartCol + startCellRelativeCol).setBackground('#f4cccc'); // Spawn color
+
+    do {
+      finishCellRelativeRow = singleRoom.row + Math.floor(Math.random() * singleRoom.height);
+      finishCellRelativeCol = singleRoom.col + Math.floor(Math.random() * singleRoom.width);
+    } while (startCellRelativeRow === finishCellRelativeRow && startCellRelativeCol === finishCellRelativeCol);
+    sheet.getRange(mazeStartRow + finishCellRelativeRow, mazeStartCol + finishCellRelativeCol).setBackground('#b7e1cd'); // Exit color
+    Logger.log("Only one room generated, placed start/finish within it.");
+  } else {
+    Logger.log("No rooms generated, cannot place start/finish points.");
+  }
+
+  const startPoint = { r: startCellRelativeRow, c: startCellRelativeCol };
+  const finishPoint = { r: finishCellRelativeRow, c: finishCellRelativeCol };
+
+  // --- Read Pointer Position for Monster Table Selection ---
+  const pointerRange = sheet.getRange("M13:M21");
+  const pointerValues = pointerRange.getDisplayValues();
+  let pointerRow = -1;
+
+  for (let r = 0; r < pointerValues.length; r++) {
+    if (pointerValues[r][0].includes('➤')) {
+      pointerRow = r;
+      break;
+    }
+  }
+
+  let selectedMonsterRangeStart = 0;
+  let selectedMonsterRangeEnd = 3;
+
+  if (pointerRow !== -1) {
+    const adjacentCellAbsoluteRow = 13 + pointerRow;
+    const adjacentCellCol = 14;
+
+    const adjacentCell = sheet.getRange(adjacentCellAbsoluteRow, adjacentCellCol);
+    const adjacentCellBackgroundColor = adjacentCell.getBackground();
+    Logger.log(`Pointer found at M${adjacentCellAbsoluteRow}. Adjacent cell N${adjacentCellAbsoluteRow} background: ${adjacentCellBackgroundColor}`);
+
+    const whiteColors = ["#ffffff", "#f8f8f8", "#f0f0f0"];
+    const lightRed2Color = "#ffe6e6";
+    const blackColors = ["#000000", "#111111", "#333333"];
+
+    if (whiteColors.includes(adjacentCellBackgroundColor.toLowerCase()) || adjacentCellBackgroundColor.toLowerCase() === lightRed2Color) {
+      Logger.log("Adjacent cell is white or light red 2. Selecting from first 4 monsters.");
+      selectedMonsterRangeStart = 0;
+      selectedMonsterRangeEnd = 3;
+    } else if (blackColors.includes(adjacentCellBackgroundColor.toLowerCase())) {
+      Logger.log("Adjacent cell is black. Selecting from last 4 monsters.");
+      selectedMonsterRangeStart = 4;
+      selectedMonsterRangeEnd = 7;
+    } else {
+      Logger.log(`Unexpected background color '${adjacentCellBackgroundColor}'. Defaulting to first 4 monsters.`);
+      selectedMonsterRangeStart = 0;
+      selectedMonsterRangeEnd = 3;
+    }
+  } else {
+    Logger.log("No pointer (➤) found in M13:M21. Defaulting to first 4 monsters.");
+  }
+
+  // --- Monster Placement Logic ---
+  // Define mapping for image source cells on the 'Map' sheet
+  const IMAGE_SOURCE_CELLS = {
+    'Q10': 'Q10', // Small Monster
+    'S10': 'S10', // Medium Monster
+    'U10': 'U10', // Large Monster
+    'W10': 'W10'  // Integrity Monster
+  };
+
+  const monsterData = [
+    { spriteSymbolCell: "Q10", hyperlinkSourceTableBase: "Q12:Q19" },
+    { spriteSymbolCell: "S10", hyperlinkSourceTableBase: "S12:S19" },
+    { spriteSymbolCell: "U10", hyperlinkSourceTableBase: "U12:U19" },
+    { spriteSymbolCell: "W10", hyperlinkSourceTableBase: "W12:W19" }
+  ];
+
+  const availableRoomsForMonsters = [...rooms];
+  const monstersToPlace = []; // Array to temporarily store monster data before writing to sheet
+
+  for (const monsterInfo of monsterData) {
+    Logger.log(`Processing monster type from ${monsterInfo.spriteSymbolCell}`);
+    if (availableRoomsForMonsters.length === 0) {
+      Logger.log("No more rooms available for monster placement. Breaking loop.");
+      break;
+    }
+
+    const baseRange = sheet.getRange(monsterInfo.hyperlinkSourceTableBase);
+    const hyperlinkSourceTableCols = baseRange.getNumColumns();
+
+    const actualStartRow = baseRange.getRow() + selectedMonsterRangeStart;
+    const actualNumRows = selectedMonsterRangeEnd - selectedMonsterRangeStart + 1;
+    const actualCol = baseRange.getColumn();
+
+    const hyperlinkTableRange = sheet.getRange(actualStartRow, actualCol, actualNumRows, hyperlinkSourceTableCols);
+    const hyperlinkTableValues = hyperlinkTableRange.getRichTextValues();
+    Logger.log(`  Selecting hyperlinks from actual range: ${hyperlinkTableRange.getA1Notation()}`);
+
+    // Filter for valid entries (those with non-empty text)
+    const validMonsterEntries = [];
+    for (let i = 0; i < hyperlinkTableValues.length; i++) {
+        const richTextValue = hyperlinkTableValues[i] && hyperlinkTableValues[i][0];
+        if (richTextValue && richTextValue.getText() && richTextValue.getText().toString().trim() !== "") {
+            validMonsterEntries.push({
+                text: richTextValue.getText().toString().trim(),
+                url: richTextValue.getLinkUrl() || ""
+            });
+        }
+    }
+
+    let chosenHyperlinkFromTable = null;
+    let chosenMonsterName = null;
+    
+    if (validMonsterEntries.length > 0) {
+        const randomIndex = Math.floor(Math.random() * validMonsterEntries.length);
+        const chosenEntry = validMonsterEntries[randomIndex];
+        chosenMonsterName = chosenEntry.text;
+        chosenHyperlinkFromTable = chosenEntry.url;
+        Logger.log(`  Found entry: '${chosenMonsterName}' with hyperlink: '${chosenHyperlinkFromTable}' from filtered list.`);
+    } else {
+        Logger.log(`  No valid text content found in range ${hyperlinkTableRange.getA1Notation()}. Skipping this monster type.`);
+        continue;
+    }
+
+    let originalSpriteRichTextValue = null;
+    let originalSpriteSourceCellA1 = null; // Store A1 notation of the source cell
+
+    // MODIFIED: Use getDisplayValue() for both Map and Map SFW for consistency and reliability with text sprites
+    originalSpriteSourceCellA1 = monsterInfo.spriteSymbolCell;
+    const originalSpriteText = sheet.getRange(originalSpriteSourceCellA1).getDisplayValue();
+    originalSpriteRichTextValue = SpreadsheetApp.newRichTextValue().setText(originalSpriteText).build();
+    Logger.log(`  Using text sprite '${originalSpriteText}' from ${originalSpriteSourceCellA1} for ${currentSheetName}.`);
+    
+    let placedInRoom = false;
+    let monsterPlacementAttemptsInRoom = 0;
+    const maxMonsterPlacementAttemptsInRoom = 50;
+    let targetRoom;
+    let monsterCellRelativeRow, monsterCellRelativeCol;
+
+    if (availableRoomsForMonsters.length > 0) {
+      const initialRandomRoomIndex = Math.floor(Math.random() * availableRoomsForMonsters.length);
+      targetRoom = availableRoomsForMonsters[initialRandomRoomIndex];
+      
+      while (!placedInRoom && monsterPlacementAttemptsInRoom < maxMonsterPlacementAttemptsInRoom) {
+        monsterPlacementAttemptsInRoom++;
+        
+        monsterCellRelativeRow = targetRoom.row + Math.floor(Math.random() * targetRoom.height);
+        monsterCellRelativeCol = targetRoom.col + Math.floor(Math.random() * targetRoom.width);
+
+        if ((monsterCellRelativeRow === startPoint.r && monsterCellRelativeCol === startPoint.c) ||
+            (monsterCellRelativeRow === finishPoint.r && finishCellRelativeCol === finishPoint.c)) {
+          Logger.log(`  Attempt ${monsterPlacementAttemptsInRoom}: Cell [${monsterCellRelativeRow},${monsterCellRelativeCol}] is a spawn point, retrying within this room.`);
+          continue;
+        }
+        
+        placedInRoom = true;
+      }
+
+      if (placedInRoom) {
+        availableRoomsForMonsters.splice(initialRandomRoomIndex, 1);
+        Logger.log(`  Selected room for placement: [R:${targetRoom.row}, C:${targetRoom.col}] W:${targetRoom.width}, H:${targetRoom.height}`);
+        
+        const dungeonMonsterAbsoluteRow = mazeStartRow + monsterCellRelativeRow;
+        const dungeonMonsterAbsoluteCol = mazeStartCol + monsterCellRelativeCol;
+        
+        // Store monster data for persistent tracking
+        monstersToPlace.push({
+          name: chosenMonsterName,
+          row: dungeonMonsterAbsoluteRow,
+          col: dungeonMonsterAbsoluteCol,
+          originalSpriteRichTextValue: originalSpriteRichTextValue, // Store the full RichTextValue
+          hyperlink: chosenHyperlinkFromTable,
+          originalSpriteSourceCell: originalSpriteSourceCellA1 // Store source A1 for moveMonsters
+        });
+        Logger.log(`  Queued monster '${chosenMonsterName}' for placement at [R:${dungeonMonsterAbsoluteRow}, C:${dungeonMonsterAbsoluteCol}].`);
+
+      } else {
+        Logger.log(`  Could not find a non-spawn point in room [R:${targetRoom.row}, C:${targetRoom.col}] for monster. Skipping monster for this room.`);
+      }
+    } else {
+        Logger.log("  No rooms left for monster placement, skipping this monster type.");
+    }
+  }
+
+  // --- Place all queued monsters on the map and update _MonsterPositions_ sheet ---
+  const monsterPositionsData = [];
+  for (const monster of monstersToPlace) {
+    const dungeonMonsterCell = sheet.getRange(monster.row, monster.col);
+
+    let finalRichTextValueBuilder = monster.originalSpriteRichTextValue.copy();
+    if (monster.hyperlink) {
+        finalRichTextValueBuilder.setLinkUrl(monster.hyperlink);
+    }
+    dungeonMonsterCell.setRichTextValue(finalRichTextValueBuilder.build());
+    
+    if (monster.name) {
+      dungeonMonsterCell.setNote(monster.name);
+    }
+    Logger.log(`  Placed monster '${monster.name}' (from ${monster.originalSpriteSourceCell}) into dungeon cell: ${dungeonMonsterCell.getA1Notation()}.`);
+    
+    // Add to data for _MonsterPositions_ sheet
+    monsterPositionsData.push([
+      monster.name,
+      monster.row,
+      monster.col,
+      // We don't store spriteText directly anymore, it's part of the RichTextValue
+      // We'll reuse the original source cell A1 notation to retrieve the sprite.
+      '', // Placeholder for SpriteText, as it's now implicitly part of RichTextValue from source
+      monster.hyperlink,
+      monster.originalSpriteSourceCell // Store the A1 notation of the source cell for the sprite
+    ]);
+  }
+
+  // Write all monster positions to the _MonsterPositions_ sheet
+  if (monsterPositionsData.length > 0) {
+    // Clear existing data and headers first
+    monsterPositionsSheet.clearContents();
+    monsterPositionsSheet.getRange('A1:F1').setValues([ // Ensure header matches new columns
+      ['MonsterName', 'Row', 'Col', 'SpriteText', 'Hyperlink', 'OriginalSpriteSourceCell']
+    ]).setFontWeight('bold');
+
+    monsterPositionsSheet.getRange(2, 1, monsterPositionsData.length, monsterPositionsData[0].length)
+                         .setValues(monsterPositionsData);
+    Logger.log(`Saved ${monsterPositionsData.length} monster positions to _MonsterPositions_ sheet.`);
+  }
+
+  Logger.log("generateMaze function (dungeon mode with corridors and monsters) finished.");
+}

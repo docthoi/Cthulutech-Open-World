@@ -1,0 +1,165 @@
+/**
+ * Handles edits made to the Encounter table (BG38:BI58) on sheets
+ * that include "PC" in their name, and manages creature turn order generation
+ * based on a checkbox at BG38.
+ *
+ * @param {GoogleAppsScript.Events.SheetsOnEdit} e The event object from the onEdit trigger.
+ * @returns {boolean} True if the edit was handled by this function, false otherwise.
+ */
+function handleEncounterEdit(e) {
+  const range = e.range;
+  const sheet = e.source.getActiveSheet();
+  const sheetName = sheet.getName();
+  const spreadsheet = e.source;
+
+  // Check if the sheet name contains "PC"
+  const isPcSheet = sheetName.includes("PC");
+
+  // Define the overall encounter table range for general edit detection
+  // This covers BG (58) to BI (60).
+  const isEncounterRange = range.getColumn() >= 58 && range.getColumn() <= 60 &&
+                           range.getRow() >= 38 && range.getRow() <= 58;
+
+  if (isPcSheet && isEncounterRange) {
+    // Check if the edit is the checkbox at BG38 (Column 58, Row 38) and it's being checked
+    if (range.getA1Notation() === 'BG38' && range.getValue() === true) {
+      Logger.log('Checkbox at BG38 clicked on a PC sheet. Initiating creature turn order generation and sync.');
+
+      const bestiarySheet = spreadsheet.getSheetByName('Bestiary');
+      if (!bestiarySheet) {
+        Logger.log('Bestiary sheet not found. Cannot proceed with turn order generation.');
+        // Uncheck the checkbox if Bestiary sheet is not found to prevent infinite loops
+        range.setValue(false);
+        return false;
+      }
+
+      // --- Get names from specific AW cells ---
+      let specificCreatureNames = [];
+      const specificAwRows = [38, 41, 44, 47, 50, 53, 56]; // The desired rows in AW column (49)
+      specificAwRows.forEach(row => {
+        const name = sheet.getRange(row, 49).getValue(); // Get value from AW[row]
+        if (name && name.toString().trim() !== '') {
+          specificCreatureNames.push(name.toString().trim());
+        }
+      });
+      const creatureNames = specificCreatureNames;
+      // --- END Get names from specific AW cells ---
+
+      // Get Bestiary data
+      const bestiaryData = bestiarySheet.getDataRange().getValues();
+      const bestiaryHeaders = bestiaryData[0];
+      const nameColumnIndex = bestiaryHeaders.indexOf('Name');
+      const secondaryAttributesColumnIndex = bestiaryHeaders.indexOf('Secondary Attributes');
+
+      if (nameColumnIndex === -1 || secondaryAttributesColumnIndex === -1) {
+        Logger.log('Required columns (Name or Secondary Attributes) not found in Bestiary sheet.');
+        // Uncheck the checkbox if columns are not found
+        range.setValue(false);
+        return false;
+      }
+
+      let turnOrderEntries = []; // To store {roll: totalRoll, name: creatureName} pairs
+
+      creatureNames.forEach(creatureName => {
+        const nameToSearch = creatureName.toString().trim();
+        if (!nameToSearch) return; // Skip if name is empty
+
+        let reflexValue = 1; // Default Reflex value
+
+        // Find creature in Bestiary
+        for (let i = 1; i < bestiaryData.length; i++) { // Start from 1 to skip headers
+          if (bestiaryData[i][nameColumnIndex] && bestiaryData[i][nameColumnIndex].toString().trim() === nameToSearch) {
+            const secondaryAttributes = bestiaryData[i][secondaryAttributesColumnIndex];
+            if (secondaryAttributes) {
+              const reflexMatch = secondaryAttributes.match(/Reflex (\d+)/);
+              if (reflexMatch && reflexMatch[1]) {
+                reflexValue = parseInt(reflexMatch[1]);
+              }
+            }
+            break; // Creature found, no need to continue searching
+          }
+        }
+
+        // Roll a d10 and add reflex
+        const d10Roll = Math.floor(Math.random() * 10) + 1;
+        const totalRoll = d10Roll + reflexValue;
+
+        turnOrderEntries.push({roll: totalRoll, name: nameToSearch});
+      });
+
+      // Sort entries by roll (descending)
+      turnOrderEntries.sort((a, b) => b.roll - a.roll);
+
+      // Prepare values for the MERGED BH:BI cells (20 rows)
+      // Each inner array has only one element because we write to a single merged cell.
+      let turnOrderDisplayValues = Array(20).fill(['']);
+
+      // Populate turn order display values based on sorted entries
+      turnOrderEntries.forEach((entry, index) => {
+        if (index < 20) { // Ensure we don't go out of bounds for the 20 slots
+          // Concatenate name and roll for display in the single merged cell
+          turnOrderDisplayValues[index] = [`${entry.name} (${entry.roll})`];
+        }
+      });
+
+      // --- CRITICAL CORRECTION: TARGETING BH39:BH58 (Column 59) ---
+      // If BH:BI are merged, BH (column 59) is the top-left cell of the merged range.
+      // Writing to BH will populate the entire BH:BI merged cell.
+      // This will NOT overwrite BG (column 58).
+      const currentSheetMergedDisplayRange = sheet.getRange(39, 59, 20, 1); // Target BH39:BH58 (1 column)
+      currentSheetMergedDisplayRange.setValues(turnOrderDisplayValues);
+
+      // Synchronize these combined display values across all PC sheets
+      const allSheets = spreadsheet.getSheets();
+      allSheets.forEach(function(otherSheet) {
+        if (otherSheet.getName().includes("PC") && otherSheet.getName() !== sheetName) {
+          Logger.log(`Synchronizing generated turn order (Name (Roll)) to sheet: "${otherSheet.getName()}"`);
+          const targetMergedDisplayRange = otherSheet.getRange(39, 59, 20, 1); // BH39:BH58
+          targetMergedDisplayRange.setValues(turnOrderDisplayValues);
+        }
+      });
+
+      // Uncheck the checkbox after completion
+      range.setValue(false);
+      return true; // Checkbox action handled and synced
+    } else if (range.getColumn() === 58 && range.getRow() > 38) {
+      // This block explicitly handles edits in BG column (the visual aid numbers).
+      // It correctly logs it but DOES NOT synchronize.
+      Logger.log(`Edit in BG column (excluding BG38) detected on sheet "${sheetName}" at ${range.getA1Notation()}. No sync for row numbers.`);
+      return true; // Handled, but no sync needed for BG column (the numbers 20-1)
+    }
+    else {
+      // This is the original general encounter table edit logic,
+      // designed to sync manual edits in the BH:BI range.
+      // If BH:BI are merged, any manual edit in that merged cell will register as an edit
+      // in BH (column 59). This block will correctly pick up that edit from BH.
+      // Since `getValues()` on a merged cell will return the value in the top-left cell,
+      // and `setValues()` will write it correctly, this block should still work for manual edits
+      // of the combined name/roll in the merged BH:BI cells.
+      const startRow = 39;    // Start row for editable content
+      const endRow = 58;      // End row for editable content
+      const startCol = 59;    // Column BH
+      const endCol = 60;      // Column BI
+      const sourceRange = sheet.getRange(startRow, startCol, endRow - startRow + 1, endCol - startCol + 1);
+      const valuesToSync = sourceRange.getValues();
+
+      Logger.log(`Encounter general edit detected on sheet "${sheetName}" at ${range.getA1Notation()}.`);
+      Logger.log(`Values to sync from ${sourceRange.getA1Notation()}:`);
+      Logger.log(JSON.stringify(valuesToSync));
+
+      const allSheets = spreadsheet.getSheets();
+
+      // Iterate through all sheets to find other "PC" sheets and synchronize
+      allSheets.forEach(function(otherSheet) {
+        if (otherSheet.getName().includes("PC") && otherSheet.getName() !== sheetName) {
+          Logger.log(`Synchronizing encounter general data to sheet: "${otherSheet.getName()}"`);
+          const targetRange = otherSheet.getRange(startRow, startCol, endRow - startRow + 1, endCol - startCol + 1);
+          targetRange.setValues(valuesToSync);
+        }
+      });
+      return true; // Edit handled and synced
+    }
+  }
+
+  return false; // Not a relevant edit for any handler
+}

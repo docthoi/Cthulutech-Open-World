@@ -1,0 +1,162 @@
+/**
+ * RaceHandler.gs
+ * This script populates racial and profession-based attribute bonuses
+ * on all "PC" sheets in the Google Sheet.
+ */
+
+function RaceHandler() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const raceSheet = ss.getSheetByName("Race");
+
+  if (!raceSheet) {
+    Logger.log("Error: 'Race' sheet not found. Please ensure a sheet named 'Race' exists.");
+    return;
+  }
+  Logger.log("RaceHandler started.");
+
+  // Define the base attributes to be set in D16:D21
+  const baseAttributes = [6, 6, 6, 6, 6, 5]; // Agility, Intellect, Perception, Presence, Strength, Tenacity
+  const attributeMap = { // This map is not used in the current version but is good for reference
+    "Agility": 0,
+    "Intellect": 1,
+    "Perception": 2,
+    "Presence": 3,
+    "Strength": 4,
+    "Tenacity": 5
+  };
+  const attributeCellRows = {
+    "Agility": 16,
+    "Intellect": 17,
+    "Perception": 18,
+    "Presence": 19,
+    "Strength": 20,
+    "Tenacity": 21
+  };
+  Logger.log("Attribute mappings initialized.");
+
+  // Define human profession bonuses (UPDATED: now includes specific Arcanotechnician roles)
+  const humanProfessionBonuses = {
+    "Arcanotechnician (Technician)": "Intellect", // Specific profession
+    "Arcanotechnician (Engineer)": "Intellect",   // Specific profession
+    "Engel Pilot": "Tenacity",
+    "Intelligence Agent": "Perception",
+    "Mecha Pilot": "Perception",
+    "Occult Scholar": "Tenacity",
+    "Soldier": "Agility",
+    "Tager": "Tenacity"
+  };
+  Logger.log("Human profession bonuses defined (now including specific Arcanotechnician roles).");
+
+  // Get race data from the "Race" sheet (Column A for Race Name, Column E for Modifiers)
+  // Assuming Race names are in A2:A and modifiers in E2:E
+  const raceDataRange = raceSheet.getRange("A2:E" + raceSheet.getLastRow());
+  const raceValues = raceDataRange.getValues();
+  Logger.log(`Read ${raceValues.length} rows from 'Race' sheet.`);
+
+  // Map to store race modifiers for quick lookup
+  const raceModifiers = {};
+  raceValues.forEach((row, index) => {
+    const raceName = row[0] ? row[0].toString().trim() : "";
+    const modifiers = row[4] ? row[4].toString().trim() : ""; // Column E is index 4 (0-indexed)
+    if (raceName) { // Only add if raceName is not empty
+      raceModifiers[raceName] = modifiers;
+      Logger.log(`  Race sheet row ${index + 2}: Mapped Race '${raceName}' with Modifiers '${modifiers}'`);
+    } else {
+      Logger.log(`  Race sheet row ${index + 2}: Skipping empty race name.`);
+    }
+  });
+  Logger.log(`Race modifiers map: ${JSON.stringify(raceModifiers)}`);
+
+
+  // Iterate through all sheets in the spreadsheet
+  const sheets = ss.getSheets();
+  if (sheets.length === 0) {
+    Logger.log("No sheets found in the spreadsheet.");
+    return;
+  }
+  Logger.log(`Iterating through ${sheets.length} sheets.`);
+
+  sheets.forEach(sheet => {
+    // Process only sheets that start with "PC"
+    if (sheet.getName().startsWith("PC")) {
+      Logger.log(`Processing PC sheet: ${sheet.getName()}`);
+
+      // 1. Populate base attributes in D16:D21
+      Logger.log("  Populating base attributes in D16:D21.");
+      for (let i = 0; i < baseAttributes.length; i++) {
+        sheet.getRange(`D${16 + i}`).setValue(baseAttributes[i]);
+      }
+
+      // Initialize E16:E21 with zeros to clear previous bonuses
+      Logger.log("  Initializing E16:E21 with zeros.");
+      for (let i = 0; i < baseAttributes.length; i++) {
+        sheet.getRange(`E${16 + i}`).setValue(0);
+      }
+
+      // Get the selected race from E3 on the current PC sheet (THIS IS THE KEY CHANGE)
+      const selectedRace = sheet.getRange("E3").getValue();
+      Logger.log(`  Selected Race from E3: '${selectedRace}' (CONFIRMED USE OF E3)`);
+
+      // Get the profession from Z2 on the current PC sheet
+      const profession = sheet.getRange("Z2").getValue();
+      Logger.log(`  Profession from Z2: '${profession}'`);
+
+      // 2. Apply race-specific bonuses from "Race" sheet (Column E)
+      if (selectedRace && raceModifiers[selectedRace]) {
+        const modifiersString = raceModifiers[selectedRace];
+        Logger.log(`  Found Race Modifiers for '${selectedRace}': '${modifiersString}'`);
+
+        // Parse modifiers (e.g., "+1 Intellect, -1 Strength")
+        const individualModifiers = modifiersString.split(',');
+        Logger.log(`  Individual modifiers after split: ${JSON.stringify(individualModifiers)}`);
+
+        individualModifiers.forEach(mod => {
+          const trimmedMod = mod.trim(); // Trim whitespace from each individual modifier part
+          const match = trimmedMod.match(/([+-]\d+)\s*([A-Za-z]+)/);
+          if (match) {
+            const value = parseInt(match[1], 10);
+            const attributeName = match[2].trim();
+            const attributeRow = attributeCellRows[attributeName];
+
+            Logger.log(`    Matched modifier: Value='${value}', AttributeName='${attributeName}'`);
+
+            if (attributeRow) {
+              const currentBonus = sheet.getRange(`E${attributeRow}`).getValue();
+              sheet.getRange(`E${attributeRow}`).setValue(currentBonus + value);
+              Logger.log(`    Applied race bonus: ${value} to ${attributeName} (Row E${attributeRow}). New value: ${currentBonus + value}`);
+            } else {
+              Logger.log(`    Warning: Unknown attribute in race modifier string: '${attributeName}'. This attribute is not in attributeCellRows.`);
+            }
+          } else {
+            Logger.log(`    No regex match found for modifier part: '${trimmedMod}'. Check format (e.g., must be "+1 Agility").`);
+          }
+        });
+      } else {
+        Logger.log(`  Skipping race-specific bonuses: No selected race in E3 or no modifiers found for '${selectedRace}' in 'Race' sheet.`);
+      }
+
+      // 3. Apply Human profession bonuses if the race is "Human"
+      // (UPDATED: humanProfessionBonuses keys now use singular forms)
+      if (selectedRace === "Human" && profession && humanProfessionBonuses[profession]) {
+        const bonusAttribute = humanProfessionBonuses[profession];
+        const attributeRow = attributeCellRows[bonusAttribute];
+        Logger.log(`  Applying human profession bonus for '${profession}'. Bonus Attribute: '${bonusAttribute}'`);
+
+        if (attributeRow) {
+          const currentBonus = sheet.getRange(`E${attributeRow}`).getValue();
+          sheet.getRange(`E${attributeRow}`).setValue(currentBonus + 1);
+          Logger.log(`    Applied human profession bonus: +1 to ${bonusAttribute} (Row E${attributeRow}). New value: ${currentBonus + 1}`);
+        } else {
+          Logger.log(`    Warning: Could not map human profession bonus attribute: '${bonusAttribute}'. This attribute is not in attributeCellRows.`);
+        }
+      } else if (selectedRace === "Human" && (!profession || !humanProfessionBonuses[profession])) {
+        Logger.log(`  Skipping human profession bonus: Selected race is 'Human' but profession is empty or no bonus defined for '${profession}'.`);
+      } else {
+        Logger.log(`  Skipping human profession bonus: Selected race is not 'Human'.`);
+      }
+    } else {
+      Logger.log(`Skipping non-PC sheet: ${sheet.getName()}`);
+    }
+  });
+  Logger.log("RaceHandler execution completed.");
+}
